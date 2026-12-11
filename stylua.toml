@@ -1,0 +1,26 @@
+# Style for this repository, not stylua's defaults. The defaults want tabs and
+# expand every one-line `if x then return end` into three lines. This file
+# wants the opposite: two spaces, and short guard returns on one line.
+#
+# Run `stylua .` to format, `stylua --check .` to check. Both read this file;
+# there is no command-line flag needed.
+
+indent_type = "Spaces"
+indent_width = 2
+line_endings = "Unix"
+quote_style = "AutoPreferDouble"
+column_width = 100
+
+# A one-line guard stays on one line. StyLua 2.6.0's `Input` mode only keeps an
+# `if` on one line when the input node already fits on one line, so guards
+# written one line are preserved; multiline guards are not collapsed.
+collapse_simple_statement = "Input"
+
+# `rex.session.list_blocks{}` is a call with a table argument, so it keeps its
+# braces and gains the parentheses. `None` would also strip them from string
+# literals, turning `os.date("...")` into `os.date "..."`.
+call_parentheses = "Always"
+
+# `syntax = "Lua51"` keeps stylua from applying 5.2+ rules to this file. Rex
+# runs 5.1: no `goto`, no integer division.
+syntax = "Lua51"
