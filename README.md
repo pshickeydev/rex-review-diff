@@ -1,120 +1,208 @@
 # rex-review-diff
 
-A [Rex](https://www.superlogical.com/rex) Lua script that shows the pending
-git diff in a floating Rex window layered over the editor, as a colorized
-`less -R` view of `git --no-pager diff --color=always`.
+A [Rex](https://www.superlogical.com/rex) Lua script that displays a live,
+colorized Git diff in a tiled split beside the originating Rex block. Every
+hunk receives a visible `D<n>` reference, so you can request refinements such
+as `D4: extract this helper` without quoting the surrounding file.
 
-The layer is reused across runs. Re-running while a review pager is still
-open attaches a fresh pager in the same floating layer (anchored at the stale
-block) and closes the old one. Pressing `q` in the pager exits `less`, which
-closes the layer; the next run then opens a new one.
+Opening the review does not move keyboard focus or block the calling program's
+turn. Output from the program and any advisor/reviewer role remains visible
+while the diff refreshes. The script creates **no temporary files or
+directories**, in the repository or elsewhere.
 
 ## Requirements
 
-- Rex server running and `rex` CLI on `PATH`.
-- `git`, `less`, and `sh` on the machine. The script is Lua 5.1, run by Rex.
+| Dependency | Why it is required |
+| --- | --- |
+| Rex server and `rex` CLI on `PATH` | Session layout, split management, terminal sizing, detached watching, and `rex do` execution. |
+| Lua 5.1 | Runs `review-diff.lua`; Rex supplies it, so no separate Lua installation is needed. |
+| `git` | Captures the patch with `git diff` and hashes its exact bytes with `git hash-object --stdin`. |
+| POSIX `sh` | Runs the `rex do … mode=render | less -R` pager pipeline. |
+| `less` | Provides interactive scrolling, search, colors, and `q` to close the review. |
+| POSIX `pwd` | Resolves a relatively invoked script to an absolute path for its internal render/watch commands. |
 
-## Install
+Git, the shell, and `less` are executed directly; the script does not require an
+agent program or agent-specific API. There is no build step, installation helper,
+temporary file, or runtime directory.
 
-Clone the repository and run the script from it:
+For contributors, [`stylua`](https://github.com/JohnnyMorganz/StyLua) is also
+required to apply and check the pinned Lua formatting: `stylua .` and
+`stylua --check .`.
+
+## Install and run
 
 ```sh
 git clone https://github.com/pshickeydev/rex-review-diff.git
+rex do /path/to/rex-review-diff/review-diff.lua dir=/path/to/repo
 ```
 
-Two ways to run it, from the clone or from the target repository:
-
-```sh
-# From the clone, pointing at the other repository
-rex do ./review-diff.lua dir=/path/to/project
-
-# From inside the other repository, using the absolute script path
-cd /path/to/project
-rex do /path/to/rex-review-diff/review-diff.lua
-```
-
-There is no build step and no dependency to install beyond the Rex server,
-`git`, and `less`.
+Run the script by its absolute path from the target repository, or pass `dir=`
+from elsewhere. Nothing is copied into the target repository.
 
 ## Usage
 
-Run from the target repository with the script at its absolute path, or from
-anywhere with `dir=/path/to/project`:
-
 ```sh
-cd /path/to/project && rex do /path/to/rex-review-diff/review-diff.lua
-rex do /path/to/rex-review-diff/review-diff.lua dir=/path/to/project
+rex do /path/to/rex-review-diff/review-diff.lua
+rex do /path/to/rex-review-diff/review-diff.lua staged=true
+rex do /path/to/rex-review-diff/review-diff.lua untracked=true
+rex do /path/to/rex-review-diff/review-diff.lua rev=HEAD~1
+rex do /path/to/rex-review-diff/review-diff.lua rev=main..HEAD
+rex do /path/to/rex-review-diff/review-diff.lua dir=/path/to/repo
+rex do /path/to/rex-review-diff/review-diff.lua label='My Review'
+rex do /path/to/rex-review-diff/review-diff.lua stop=3
+rex do /path/to/rex-review-diff/review-diff.lua mode=list --json
 ```
-
-Argument reference (all optional; shown assuming the script is reachable as
-`review-diff.lua`):
-
-```sh
-rex do review-diff.lua                    # diff the working tree
-rex do review-diff.lua staged=true        # the index (--cached)
-rex do review-diff.lua rev=HEAD~1         # a revision
-rex do review-diff.lua rev=main..HEAD     # a range
-rex do review-diff.lua dir=/path/to/repo  # another repository
-rex do review-diff.lua focus=false        # don't raise/focus the layer
-rex do review-diff.lua label="My Review"  # separate layer per label
-rex do review-diff.lua mode=list          # print the stops manifest as JSON
-rex do review-diff.lua stop=3              # show only stop 3
-rex do review-diff.lua --args '{"bounds":{"x":0.1,"y":0.1,"w":0.8,"h":0.8}}'
-```
-
-Arguments:
 
 | Argument | Effect |
 | --- | --- |
 | `dir` | Repository or subdirectory; defaults to the current directory. |
 | `staged` | `true` diffs the index (`--cached`). |
-| `rev` | A revision or range passed to `git diff` as a single argument. |
-| `label` | Block label used to find the layer to reuse (default `Diff Review`). |
-| `bounds` | Layer bounds as `{x, y, w, h}` fractions of the window; JSON object or a JSON string with `key=value` syntax, or via `--args`. Only used when a layer is created. |
-| `focus` | Whether to raise and focus the layer (default `true`). |
-| `mode` | `"diff"` (default) opens the pager; `"list"` prints the parsed stop manifest as JSON and exits without creating a layer. The manifest is the agent-facing path: it names every reviewable unit (one stop per hunk) with its file, line range, +/- counts and the hunk text, so a prompt can be anchored to one portion of the diff. |
-| `stop` | 1-based index into the manifest (whole number). Only that stop is shown in the pager (with a header line showing `stop N/M · file · @@ ... · +a/-d`). Out-of-range or non-integer values error out. |
+| `rev` | A revision or range passed to `git diff` as one argument. |
+| `untracked` | `true` appends each non-ignored untracked file to the capture. |
+| `label` | Identifies the review in this Rex session (default `Diff Review`), up to 64 UTF-8 bytes. Use different labels for concurrent reviews. |
+| `mode` | `diff` (default), `list`, `approve`, or `verify`. |
+| `stop` | Replaces the review with an isolated view of one positive hunk number. |
+| `instance`, `scope`, `generation`, `digest` | Values returned by `approve`; all are required by `verify`. |
 
-### Agent-facing workflow
+`render` and `watch` are internal modes used by the pager pipeline and live
+refresher.
 
-`mode=list` returns a JSON object with `total` and `stops`, one entry per
-hunk (or one entry per file for binary/hunkless diffs). Reading entry N gives
-the agent the exact portion of the diff to prompt about:
+## Scope, views, and instances
+
+A **scope** is the exact repository plus `rev`/index/worktree selection and the
+`untracked` setting. A **view** is either the complete diff or one isolated
+stop. These are fingerprinted independently, so changing only `stop` does not
+change the underlying patch selection.
+
+A matching scope and view is reused. Changing scope replaces the old review and
+its watcher. `stop=N` creates an isolated instance; reopening without `stop`
+restores the complete diff. Unlike a compatibility no-op, full/isolated changes
+therefore have an observable effect.
+
+Rex block labels hold a compact scope key and truncated digest so pending/error
+states fit Rex's 128-byte limit; every update is checked for length and success.
+Manifests and approval tokens retain the full hashes.
+
+Every replacement has a new Rex block ID, called its **instance**. Approval uses
+that instance as well as the scope, generation, and full patch digest. Tokens cannot
+be replayed after close/reopen, a scope/view replacement, or a live refresh.
+Generations increase monotonically while the same labelled review is replaced.
+
+`mode=list` requires the active scope when one exists; use another label for a
+concurrent scope or reopen diff mode to replace it. List/manifest output includes
+`scope`, `view`, and `instance` alongside `generation`, `digest`, `total`, and
+`stops`. `D1…Dn` are positional references in the latest generation, not stable
+content identities. Resolve a `D<n>` comment against the latest manifest
+immediately before acting.
+
+### Commit scope and untracked files
+
+The digest certifies the **selected capture**, not an arbitrary future commit:
+
+- Default mode is the ordinary tracked worktree diff. It excludes index-only
+  changes and untracked files.
+- `staged=true` selects index content (`git diff --cached`) and excludes
+  unstaged worktree changes.
+- `rev=REV` selects that exact revision/range comparison.
+- `untracked=true` additionally runs a `/dev/null` diff for every non-ignored
+  untracked file and includes those bytes in parsing, display, and hashing.
+
+Only approve to commit the content represented by that selected scope. For a
+normal index commit, stage intended new files and review with `staged=true`; do
+not expect `untracked=true` alone to make Git include them in `git commit`.
+Keep the same `dir`, `rev`, `staged`, and `untracked` arguments when approving
+and verifying. Ignored files are not included by `untracked=true`.
+
+## Layout and live refresh
+
+The diff opens to the right of the originating Rex block with `focus=false`.
+The helper targets 100 columns for the diff while preserving 60 columns for
+the calling pane. If the window is narrower, the diff receives the remaining
+width; if no positive width remains, creation fails before changing the
+layout.
+
+The pager pipeline is `rex do … mode=render | less -R`. Before rendering, the
+internal render command asks Rex to apply the target ratio and waits until the
+terminal reports the resulting dimensions. The diff therefore does not render
+at an intermediate split width. Missing panes or persistent sizing failures
+produce a render error instead of waiting forever.
+
+A detached local `rex do … mode=watch` process polls the same Git command once
+per second and reconciles against the actual completed block label rather than
+assuming its older capture was displayed. This covers edits between watcher and
+renderer captures. After validating a changed capture, it closes the old review
+block and opens its replacement at the restored full width. Replacement resets
+pager scroll to the top and does not preserve text selection.
+
+Refresh/replacement is instance-aware. The watcher rechecks scope and block
+identity after blocking operations, and quits its remaining pagers on a normal
+pager exit. `q` therefore closes only the review split(s) and terminates its
+watcher, including during an in-flight refresh or a just-replaced pager.
+
+## Hunk references and isolated views
+
+Each stop includes `id`, `ref` (`D<n>`), `file`, old/new line ranges,
+addition/deletion counts, and plain-text hunk content. Git-quoted paths are
+unescaped; normal file headers provide correct names for unquoted paths that
+contain spaces or an embedded `" b/"` sequence. Combined diffs (unresolved
+merges) are rejected after ANSI removal.
+
+`stop=N` is for discussing a portion, not final approval. If a selected stop
+disappears during live refresh, the pager says it is absent from the new
+generation. Invalid stops and combined diffs fail before an existing review is
+replaced.
+
+## Approval before commit
+
+Final approval requires a non-empty **complete view**, a clean completed render,
+and a fresh capture whose digest equals the displayed snapshot. An isolated
+stop cannot approve unseen hunks, and an empty diff cannot mint an approval
+token.
 
 ```sh
-rex do review-diff.lua mode=list --json
+rex do /path/to/rex-review-diff/review-diff.lua mode=approve dir=/path/to/repo --json
+# {
+#   "approved": true,
+#   "instance": "block:…",
+#   "scope": "…",
+#   "generation": 3,
+#   "digest": "…"
+# }
 ```
 
-A stop's `text` is the diff hunk itself (plus any file-header lines for
-files with no hunks). Combine with `stop=N` to open the floating layer
-showing just that stop for the user to look at alongside the agent's answer.
+Pass every returned value to verification immediately before committing, with
+the same Git scope arguments used to open the review:
 
-`stop=N` renders through a temporary file (deleted when the pager exits)
-instead of the command line, so large stops don't fail to launch. Paths
-with non-ASCII or special characters are decoded from git's quoted form,
-and combined diffs (unresolved merges) are rejected with a clear error
-instead of producing wrong metadata.
+```sh
+rex do /path/to/rex-review-diff/review-diff.lua mode=verify dir=/path/to/repo \
+  instance=block:REVIEW_INSTANCE scope=SCOPE_HASH \
+  generation=3 digest=DISPLAYED_GIT_BLOB_SHA1 --json
+```
 
+Verification fails unless the review is open, the scope matches, the full view
+matches the exact instance/generation/digest, and the current capture still has
+that digest. Closing the review invalidates its token because its instance can
+never be reused. No approval record is written to disk; the calling program
+carries the small JSON token in its workflow.
 
-`rex do ./review-diff.lua` only works when the script is in the current
-directory; from another repository, use the absolute path to the script or
-pass `dir=/path/to/project`. Nothing is copied into the target repository.
+Showing the diff is not a blocking program gate. Review may remain open while
+work continues; final approval is requested only after the calling program and
+any advisor/reviewer role have settled and all resulting edits are visible in a
+complete view.
 
-## Safety behavior
+## Failure behavior
 
-The script preflights the exact `git diff` argv (with `--quiet`, including
-`--cached` and `--end-of-options` when applicable) before replacing the
-current pager. Any exit code other than 0 (no changes) or 1 (changes) — e.g.
-128 for a bad revision or 129 for a `--cached` range — fails the script and
-leaves the current review layer untouched.
+New reviews and manifests validate their Git capture before creating or
+replacing a pager. Bad revisions, invalid `--cached` ranges, and capture/parse
+failures leave the existing review untouched; these errors mark its block label
+`refresh error` and approval remains closed. A healthy capture of the same
+snapshot clears that flag.
 
-A refresh reuses the layer only when every block in the existing layer carries
-the review label. If the user took the layer over with their own block, a
-fresh layer is created instead.
+After replacement starts, split ownership or renderer failures cannot restore
+the closed old pager. The new block instead shows a `render error`. Healthy
+captures retry rendering with bounded attempts so one transient failure does
+not leave a permanent `rendering` block. Approval remains closed until a clean,
+complete generation is visibly rendered.
 
-`mode=list` and `stop=N` run the same `git diff` argv (with `--color=never`)
-that the preflight validated, so they share its safety behavior: a bad
-revision fails before any layer is touched. `stop=N` additionally checks
-the range before opening the layer, so an out-of-range index fails cleanly
-instead of showing an empty pager. Both paths reject combined diffs
-(unresolved merges) before parsing.
+Hashing uses `git hash-object --stdin`; no files are needed for raw captures,
+rendered snapshots, manifests, watcher state, scope fingerprints, or approval.
