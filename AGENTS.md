@@ -7,6 +7,8 @@ This repository contains one Rex Lua script, `review-diff.lua`, plus
 
 `review-diff.lua` opens the pending git ref/index/working-tree diff in a tiled
 split beside the originating Rex block. Every hunk has a visible `D<n>` marker.
+It displays only the requested scope; it never certifies approval or controls
+commit readiness.
 A detached local `rex do` watcher keeps live state in memory and refreshes the
 `rex do ... mode=render | less -R` pager pipeline. There is no build step and no
 dependency beyond the Rex server, `git`, `less`, `sh`, and `pwd`. It does not
@@ -34,8 +36,8 @@ There is no test suite. The correctness contract is behavioral: bad `rev` or a
 `--cached` range must fail before the existing review split is touched; refresh
 must not move calling-pane focus; `stop=N` replaces only after validation; `q`
 and stale watcher cancellation must close all of that watcher's pagers.
-Approval must be full-view-only and instance/scope/generation/digest-exact,
-including after close/reopen and scope replacements.
+The public modes are only `diff` and `list`; `render` and `watch` are internal.
+There are no approval, verification, staging, commit, or push controls.
 
 ## Invariants
 
@@ -61,17 +63,17 @@ including after close/reopen and scope replacements.
 - Review identity has three parts: scope fingerprint (repository, Git
   selection, untracked), view (full or D-stop), and unique Rex block instance.
   Reuse requires an exact scope+view match; reopening an isolated view without
-  stop must restore the full view. List/approve/verify reject scope mismatch.
+  stop must restore the full view. List rejects scope ownership mismatches.
   User labels are at most 64 UTF-8 bytes. Block labels use compact metadata
-  keys within Rex's 128-byte limit, every update is checked, and manifests and
-  approval tokens retain full hashes. Error-label generation needs no Git call.
+  keys within Rex's 128-byte limit and every update is checked. Generation,
+  scope keys, block IDs, and digests synchronize display ownership only; they
+  are not authorization state. Error-label generation needs no Git call.
 - Watchers reconcile against the actual rendered label/digest, not just their
   own older capture. Retry completed render errors with bounded attempts;
   sizing must fail rather than wait forever. Recheck instance/scope after
   blocking capture/parsing and close owned pagers on stale cancellation/q.
-- Any replacement/close invalidates approval through the unique instance ID.
-  Final approval requires a non-empty full view and a clean completed render.
-  Verify needs all four token fields: instance, scope, generation, and digest.
+- Keep commit readiness and human approval outside this script. Do not add
+  approval modes, retained tokens, or Git write operations to the viewer.
 - Split creation and resizing use `session.new_split` and `session.resize_pane`.
 
 ## Style

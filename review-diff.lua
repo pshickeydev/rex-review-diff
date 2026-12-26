@@ -1,11 +1,9 @@
--- review-diff.lua — live, addressable Git diffs in a split beside the agent.
+-- review-diff.lua — live, addressable Git diffs beside the originating block.
 -- No files, directories, or persistent state outside this process are created.
 --
 --   rex do review-diff.lua [dir=DIR] [staged=true] [rev=REV] [label=LABEL]
 --   rex do review-diff.lua stop=3                 -- replace the view with D3
 --   rex do review-diff.lua mode=list --json       -- latest manifest
---   rex do review-diff.lua mode=approve dir=DIR   -- get an approval token
---   rex do review-diff.lua mode=verify dir=DIR generation=N digest=HASH
 --
 -- render runs inside the pager pipeline. watch runs as a detached local rex do
 -- process and keeps its live generation state in memory until less closes.
@@ -325,7 +323,7 @@ end
 local function render_snapshot(config, stops, generation, digest, error_text)
   local out = {
     string.format(
-      "\27[1mReview R%d · %s · D<n> references use the latest generation · approval is snapshot-exact\27[0m\n",
+      "\27[1mReview R%d · %s · D<n> references use the latest generation · live updates\27[0m\n",
       generation,
       digest:sub(1, 12)
     ),
@@ -733,8 +731,8 @@ if mode == "watch" then
   return
 end
 
-if mode ~= "diff" and mode ~= "list" and mode ~= "approve" and mode ~= "verify" then
-  error('mode must be "diff", "list", "approve", or "verify"', 0)
+if mode ~= "diff" and mode ~= "list" then
+  error('mode must be "diff" or "list"', 0)
 end
 
 local config = config_from_args()
@@ -756,7 +754,6 @@ local function manifest(generation, digest)
     rev = config.rev,
     staged = config.staged,
     untracked = config.untracked,
-    scope = requested_scope,
     view = view_name(config),
     generation = generation,
     digest = digest,
@@ -778,56 +775,9 @@ if mode == "list" then
   local result = manifest(projected_generation(), captured.digest)
   if review ~= nil then
     result.block_id = review.block_id
-    result.instance = review.block_id
-    result.scope = requested_scope
     result.view = review.view
   end
   return result
-end
-
-if mode == "approve" or mode == "verify" then
-  if review == nil or not same_scope then
-    error("no displayed review exists for this Git scope", 0)
-  end
-  if review.view ~= "full" then
-    error("final approval requires the complete diff; reopen without stop", 0)
-  end
-  if #stops == 0 then error("no changes are available to approve", 0) end
-  if review.refresh_error or review.render_error then
-    error("the last refresh failed; wait for a clean generation", 0)
-  end
-  if review.pending then
-    error("the review is still rendering; wait for its visible generation", 0)
-  end
-  if review.digest ~= digest_key(captured.digest) then
-    error("the current diff differs from the displayed snapshot; review it again", 0)
-  end
-  if mode == "verify" then
-    local generation = tonumber(rex.args.generation)
-    if
-      generation == nil
-      or rex.args.digest == nil
-      or rex.args.instance == nil
-      or rex.args.scope == nil
-    then
-      error("verify requires all values returned by approve", 0)
-    end
-    if
-      generation ~= review.generation
-      or rex.args.digest ~= captured.digest
-      or rex.args.instance ~= review.block_id
-      or rex.args.scope ~= requested_scope
-    then
-      error("approval is stale or belongs to another review instance or scope", 0)
-    end
-  end
-  return {
-    approved = true,
-    instance = review.block_id,
-    scope = requested_scope,
-    generation = review.generation,
-    digest = captured.digest,
-  }
 end
 
 -- Only an exact scope+view match is reusable. In particular, reopening a
@@ -835,8 +785,6 @@ end
 if same_scope and review.view == requested_view then
   local result = manifest(projected_generation(), captured.digest)
   result.block_id = review.block_id
-  result.instance = review.block_id
-  result.scope = requested_scope
   result.view = review.view
   result.anchor_id = config.anchor_id
   result.reused = true
@@ -847,8 +795,7 @@ if config.stop ~= nil and config.stop > #stops then
 end
 if config.anchor_id == nil then error("review requires the originating Rex block", 0) end
 
--- A changed scope or view starts a new review instance. Unique block IDs,
--- rather than the generation alone, invalidate all previous approval tokens.
+-- A changed scope or view requires a new pager and watcher.
 if review ~= nil then
   rex.call("block.close", { block_id = review.block_id, session_id = rex.session_id })
 end
@@ -868,7 +815,6 @@ end
 
 local result = manifest(next_generation, captured.digest)
 result.block_id = review_id
-result.instance = review_id
 result.anchor_id = config.anchor_id
 result.reused = false
 return result
