@@ -69,12 +69,12 @@ rex do /path/to/rex-review-diff/review-diff.lua mode=list --json
 | `staged` | `true` diffs the index (`--cached`). |
 | `rev` | A revision or range passed to `git diff` as one argument. |
 | `untracked` | `true` appends each non-ignored untracked file to the capture. |
-| `label` | Identifies the review in this Rex session (default `Diff Review`), up to 64 UTF-8 bytes. Use different labels for concurrent reviews. |
+| `label` | Identifies the review in this Rex session (default `Diff Review`), up to 48 UTF-8 bytes. Use different labels for concurrent reviews. |
 | `mode` | `diff` (default) displays the diff; `list` returns its hunk manifest as JSON. |
 | `stop` | Replaces the review with an isolated view of one positive hunk number. Not supported by the revdiff backend. |
 
-`render` and `watch` are internal modes used by the pager pipeline and live
-refresher.
+`render`, `watch`, and `cleanup` are internal modes used by the pager
+pipeline, live refresher, and revdiff temp-dir reaper.
 
 Set `REX_REVIEW_DIFF_REVDIFF=0` to disable the revdiff backend (always less) or
 `REX_REVIEW_DIFF_REVDIFF=1` to force it (error if missing).

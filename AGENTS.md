@@ -38,7 +38,8 @@ There is no test suite. The correctness contract is behavioral: bad `rev` or a
 `--cached` range must fail before the existing review split is touched; refresh
 must not move calling-pane focus; `stop=N` replaces only after validation; `q`
 and stale watcher cancellation must close all of that watcher's pagers.
-The public modes are only `diff` and `list`; `render` and `watch` are internal.
+The public modes are only `diff` and `list`; `render`, `watch`, and `cleanup`
+are internal.
 There are no approval, verification, staging, commit, or push controls.
 
 ## Invariants
@@ -90,7 +91,7 @@ There are no approval, verification, staging, commit, or push controls.
   selection, untracked), view (full or D-stop), and unique Rex block instance.
   Reuse requires an exact scope+view match; reopening an isolated view without
   stop must restore the full view. List rejects scope ownership mismatches.
-  User labels are at most 64 UTF-8 bytes. Block labels use compact metadata
+  User labels are at most 48 UTF-8 bytes. Block labels use compact metadata
   keys within Rex's 128-byte limit and every update is checked. Generation,
   scope keys, block IDs, and digests synchronize display ownership only; they
   are not authorization state. Error-label generation needs no Git call.

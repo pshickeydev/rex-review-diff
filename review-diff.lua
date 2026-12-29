@@ -18,11 +18,15 @@
 local LABEL_DEFAULT = "Diff Review"
 local REVIEW_MIN_COLUMNS = 100
 local AGENT_MIN_COLUMNS = 60
-local MAX_LABEL_BYTES = 64
+-- User labels are capped so the computed Rex block label (label + scope + view
+-- + generation + digest + optional state suffix) always fits MAX_REX_LABEL_BYTES.
+-- Worst-case suffix is ~45 bytes, leaving headroom under the 128-byte limit.
+local MAX_LABEL_BYTES = 48
 local MAX_REX_LABEL_BYTES = 128
 
 local function shell_quote(s)
-  return "'" .. tostring(s):gsub("'", [['\'']]) .. "'"
+  -- POSIX-safe: close quote, escaped quote, reopen quote: '\''
+  return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
 end
 
 local function sh_quote_all(argv)
@@ -47,24 +51,37 @@ end
 local function config_from_args()
   local label = rex.args.label
   if label == nil or label == "" then label = LABEL_DEFAULT end
+  label = tostring(label)
   if #label > MAX_LABEL_BYTES then
     error("label must be at most " .. MAX_LABEL_BYTES .. " UTF-8 bytes", 0)
   end
   return {
-    toplevel = resolve_toplevel(rex.args.dir or "."),
-    rev = rex.args.rev,
+    toplevel = resolve_toplevel(tostring(rex.args.dir or ".")),
+    rev = rex.args.rev ~= nil and tostring(rex.args.rev) or nil,
     staged = rex.args.staged == true,
     label = label,
     anchor_id = rex.args.anchor,
     review_id = rex.args.block,
-    stop = rex.args.stop ~= nil and tonumber(rex.args.stop) or nil,
+    -- stop is validated and converted in the caller (validate_stop); keep the
+    -- raw value here so numeric-looking arguments are not coerced prematurely.
+    stop = rex.args.stop,
     untracked = rex.args.untracked == true,
-    display_scope = rex.args.display_scope,
+    display_scope = rex.args.display_scope ~= nil and tostring(rex.args.display_scope) or nil,
   }
 end
 
 local function git_diff_argv(config)
-  local argv = { "git", "--no-pager", "diff", "--color=always" }
+  -- Neutralize user git config that would change or replace diff output:
+  -- external drivers, custom prefixes, and color-moved reordering.
+  local argv = {
+    "git",
+    "--no-pager",
+    "diff",
+    "--no-ext-diff",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--color=always",
+  }
   if config.staged then table.insert(argv, "--cached") end
   if config.rev then
     table.insert(argv, "--end-of-options")
@@ -108,6 +125,9 @@ local function view_name(config)
   return config.stop ~= nil and ("D" .. config.stop) or "full"
 end
 
+-- `git diff --no-index` only accepts exactly two paths (unless both are
+-- directories), so batching is impossible; one process per untracked file is
+-- the only temp-state-free form.
 local function capture_untracked(config)
   local listed, err = rex.exec(
     { "git", "ls-files", "--others", "--exclude-standard", "-z" },
@@ -122,6 +142,9 @@ local function capture_untracked(config)
       "git",
       "--no-pager",
       "diff",
+      "--no-ext-diff",
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
       "--color=always",
       "--no-index",
       "--",
@@ -151,17 +174,16 @@ local function capture_diff(config)
   if config.untracked then
     local additions, untracked_err = capture_untracked(config)
     if additions == nil then return nil, untracked_err end
+    -- Keep sections on separate lines even when git output does not end in a
+    -- newline, so the appended /dev/null patches never glue onto prior output.
+    if raw ~= "" and raw:sub(-1) ~= "\n" then raw = raw .. "\n" end
     raw = raw .. additions
   end
   local digest, hash_err = hash_text(config, raw)
   if digest == nil then return nil, hash_err end
-  local plain_capture = {}
-  for line in (raw .. "\n"):gmatch("(.-)\r?\n") do
-    table.insert(plain_capture, strip_ansi(line))
-  end
-  -- Strip ANSI once; the less viewer renders with color, revdiff gets a
-  -- plain unified diff. Keep the raw bytes for the digest.
-  return { raw = raw, plain = table.concat(plain_capture, "\n"), digest = digest }, nil
+  -- Plain text is built lazily by the revdiff backend (the only consumer);
+  -- stripping ANSI from every line on each 1s watcher poll was wasted work.
+  return { raw = raw, digest = digest }, nil
 end
 
 local function plain_lines(lines)
@@ -182,14 +204,9 @@ end
 
 -- ANSI is removed for parsing but retained in the rendered lines. A hunkless
 -- file becomes one stop so binary, rename, and mode-only changes are visible.
+-- One pass handles combined-diff detection, file stops, hunks, and headers;
+-- a separate detection pass previously scanned every line twice.
 local function parse_stops(diff)
-  for raw_line in (diff .. "\n"):gmatch("(.-)\r?\n") do
-    local line = strip_ansi(raw_line)
-    if line:match("^diff %-%-cc ") or line:match("^diff %-%-combined ") or line:match("^@@@") then
-      error("combined diffs (unresolved merges) are not supported: resolve the conflicts first", 0)
-    end
-  end
-
   local stops = {}
   local cur, cur_file = nil, nil
   local file_text, file_had_hunk = {}, false
@@ -229,35 +246,83 @@ local function parse_stops(diff)
     return tonumber(start_str) or 0, tonumber(count_str) or 0
   end
 
-  local function decode_path(raw)
+  -- Git C-quotes paths with special characters: whole path wrapped in "..."
+  -- with \NNN octal and \t \n \r \a \v \b \f \e \" \\ escapes. Unquoted paths
+  -- must be returned verbatim; running escape handling over them corrupted
+  -- literal backslashes ("a\\b" became "ab").
+  local function decode_path(raw, strip_prefix)
     if raw == nil then return nil end
-    if raw:sub(1, 1) == '"' and raw:sub(-1) == '"' then raw = raw:sub(2, -2) end
-    raw = raw:gsub(
-      "\\([0-7][0-7]?[0-7]?)",
-      function(octal)
-        return string.char(tonumber(octal, 8))
-      end
-    )
+    -- Detect quoting and strip surrounding quotes; only decode escapes if quoted
+    local was_quoted = raw:sub(1, 1) == '"' and raw:sub(-1) == '"'
+    if was_quoted then
+      raw = raw:sub(2, -2)
+    end
+    -- Strip a/ or b/ prefix (diff --git, ---, +++ carry this prefix; rename/copy do not)
+    if strip_prefix == nil then strip_prefix = true end
+    if strip_prefix then
+      raw = raw:match("^[ab]/(.*)$") or raw
+    end
+    -- If not quoted, return verbatim (no escape decoding)
+    if not was_quoted then
+      return raw
+    end
+    -- Decode escapes (only for quoted paths)
     local controls = { t = 9, n = 10, r = 13, a = 7, v = 11, b = 8, f = 12, e = 27 }
-    raw = raw:gsub('\\([\\"\\t\\n\\r\\a\\v\\b\\f\\e])', function(ch)
-      if ch == "\\" then return "\\" end
-      if ch == '"' then return '"' end
-      return string.char(controls[ch])
-    end)
-    return (raw:gsub("\\(.)", "%1"))
+    local out = {}
+    local i = 1
+    while i <= #raw do
+      local b = raw:sub(i, i)
+      if b == "\\" and i < #raw then
+        local c = raw:sub(i + 1, i + 1)
+        if controls[c] ~= nil then
+          out[#out + 1] = string.char(controls[c])
+          i = i + 2
+        elseif c >= "0" and c <= "7" then
+          local oct = raw:match("^(%d%d?%d?)", i + 1)
+          if oct ~= nil and #oct <= 3 then
+            out[#out + 1] = string.char(tonumber(oct, 8))
+            i = i + 1 + #oct
+          else
+            out[#out + 1] = c
+            i = i + 2
+          end
+        else
+          out[#out + 1] = c
+          i = i + 2
+        end
+      else
+        out[#out + 1] = b
+        i = i + 1
+      end
+    end
+    return table.concat(out)
   end
 
   local function header_path(line)
-    local new_side = line:match('^diff %-%-git%s+"a/.-"%s+"(b/.-)"$')
-    if new_side ~= nil then return (new_side:match("^b/(.*)$") or new_side) end
-    return line:match("^diff %-%-git%s+a/.-%s+b/(.+)$")
+    -- Capture with quotes so decode_path can detect and unescape quoted paths
+    local new_side = line:match('^diff %-%-git%s+"a/.-"%s+("b/.-")$')
+    if new_side ~= nil then return new_side end
+    -- Unquoted: capture the b/ prefix so decode_path strips it once
+    return line:match("^diff %-%-git%s+a/.-%s+(b/.+)$")
   end
 
+  -- The +++ header is authoritative for the new-side path. /dev/null means a
+  -- deletion; the old side of the --- header then names the deleted file.
   local function new_file_path(line)
-    local quoted = line:match('^%+%+%+ "(b/.-)"')
-    if quoted ~= nil then return (quoted:match("^b/(.*)$") or quoted) end
+    -- Capture with quotes and anchor with $ to avoid truncation at escaped quotes
+    local quoted = line:match('^%+%+%+ ("b/.-")$')
+    if quoted ~= nil then return quoted end
     local unquoted = line:match("^%+%+%+ b/(.+)$")
-    if unquoted ~= nil then return (unquoted:gsub("\t.*$", "")) end
+    if unquoted ~= nil then return "b/" .. (unquoted:gsub("\t.*$", "")) end
+    return nil
+  end
+
+  local function old_file_path(line)
+    -- Capture with quotes and anchor with $ to avoid truncation at escaped quotes
+    local quoted = line:match('^%-%-%- ("a/.-")$')
+    if quoted ~= nil then return quoted end
+    local unquoted = line:match("^%-%-%- a/(.+)$")
+    if unquoted ~= nil then return "a/" .. (unquoted:gsub("\t.*$", "")) end
     return nil
   end
 
@@ -265,14 +330,16 @@ local function parse_stops(diff)
   if not text:match("\n$") then text = text .. "\n" end
   for raw_line in text:gmatch("(.-)\r?\n") do
     local line = strip_ansi(raw_line)
-    if line:match("^diff %-%-git ") then
+    if line:match("^diff %-%-cc ") or line:match("^diff %-%-combined ") or line:match("^@@@") then
+      error("combined diffs (unresolved merges) are not supported: resolve the conflicts first", 0)
+    elseif line:match("^diff %-%-git ") then
       file_stop()
       file_text, file_had_hunk = { raw_line }, false
       local raw_path = header_path(line)
       cur_file = raw_path ~= nil and decode_path(raw_path) or "(unknown path)"
     elseif line:match("^@@") then
       push_hunk()
-      local old_range, new_range = line:match("^@@%s+-([^%s]+)%s+%+([^%s]+)")
+      local old_range, new_range = line:match("^@@%s+%-([^%s]+)%s+%+([^%s]+)")
       local old_start, old_count = parse_range(old_range)
       local new_start, new_count = parse_range(new_range)
       cur = {
@@ -296,19 +363,36 @@ local function parse_stops(diff)
         cur.dels = cur.dels + 1
       end
     elseif cur_file ~= nil then
-      -- The +++ header is unambiguous even when an unquoted path contains
-      -- spaces or " b/". Prefer it over the necessarily ambiguous diff --git
-      -- fallback. Hunkless renames/copies name their destinations explicitly.
-      local new_path = new_file_path(line)
-      if new_path ~= nil then cur_file = decode_path(new_path) end
+      -- For deletions (+++ /dev/null), record the --- old-side path now so
+      -- we have it when we see +++ /dev/null on the next line.
+      if line:match("^%-%-%- ") then
+        local old_candidate = old_file_path(line)
+        if old_candidate ~= nil then
+          -- Stash for use when we see the corresponding +++ line
+          file_text.stashed_old_path = decode_path(old_candidate)
+        end
+      end
+      -- Prefer the unambiguous +++ header over the diff --git fallback.
+      -- Hunkless renames/copies name their destinations explicitly.
+      if line:match("^%+%+%+ /dev/null") then
+        -- Deletion: use the stashed --- path if available
+        if file_text.stashed_old_path ~= nil then
+          cur_file = file_text.stashed_old_path
+        end
+      else
+        local new_path = new_file_path(line)
+        if new_path ~= nil then cur_file = decode_path(new_path) end
+      end
       local renamed = line:match("^rename to (.+)$") or line:match("^copy to (.+)$")
-      if renamed ~= nil then cur_file = decode_path(renamed) end
+      if renamed ~= nil then cur_file = decode_path(renamed, false) end
       table.insert(file_text, raw_line)
     end
   end
   file_stop()
   return stops
 end
+
+-- (set_render_final_label moved below set_review_label definition to avoid forward reference)
 
 local function public_stops(stops)
   local out = {}
@@ -331,6 +415,14 @@ end
 
 local function safe_label(text)
   return (tostring(text or "(unknown path)"):gsub("%c", "?"))
+end
+
+local function build_plain(capture)
+  local out = {}
+  for line in (capture.raw .. "\n"):gmatch("(.-)\r?\n") do
+    out[#out + 1] = strip_ansi(line)
+  end
+  return table.concat(out, "\n")
 end
 
 local function render_snapshot(config, stops, generation, digest, error_text)
@@ -380,7 +472,10 @@ local function render_snapshot(config, stops, generation, digest, error_text)
     first, last = config.stop, config.stop
   end
   for i = first, last do
-    local include = #(stops[i].header or {}) > 0
+    -- append_stop handles out-of-range stops; reading stops[i].header here
+    -- would crash on a nil stop before the guard ever ran.
+    local stop = stops[i]
+    local include = stop ~= nil and #(stop.header or {}) > 0
     append_stop(i, include)
   end
   return table.concat(out)
@@ -415,7 +510,7 @@ local function clamp_review_width(config)
     ratio = ratio,
   })
   if rerr ~= nil then
-    rex.log("warn", "could not resize review: " .. rerr .. "; " .. tostring(err))
+    rex.log("warn", "could not resize review: " .. tostring(rerr))
   end
   return false
 end
@@ -450,106 +545,42 @@ local function set_review_label(block_id, label)
   if result == nil then error("could not label review block: " .. tostring(err), 0) end
 end
 
+-- Render mode edge case: when stop > #stops, set the final label before returning
+-- so the watcher doesn't stall on visible.pending.
+local function set_render_final_label(config, generation, digest)
+  pcall(set_review_label, rex.block_id, display_label(config, generation, digest))
+end
+
 -- ---------------------------------------------------------------------------
 -- Optional revdiff backend
 --
 -- revdiff is an optional, detected viewer. When present it opens a floating
--- review pane and captures annotations through a private temp file; the less
--- viewer remains the default and the hunk-focused path.
+-- review pane and captures annotations through a private temp file; with no
+-- changes the less viewer prints "No changes.", and with an operator override
+-- it is always skipped.
 -- ---------------------------------------------------------------------------
-
-local REVDIFF_ENV_SCRUB = {
-  "REVDIFF_STAGED",
-  "REVDIFF_UNTRACKED",
-  "REVDIFF_TREE_WIDTH",
-  "REVDIFF_TAB_WIDTH",
-  "REVDIFF_NO_COLORS",
-  "REVDIFF_NO_STATUS_BAR",
-  "REVDIFF_NO_CONFIRM_DISCARD",
-  "REVDIFF_NO_CONFIRM_RELOAD",
-  "REVDIFF_NO_MOUSE",
-  "REVDIFF_NO_TREE",
-  "REVDIFF_WRAP",
-  "REVDIFF_WRAP_HANG",
-  "REVDIFF_WRAP_INDENT",
-  "REVDIFF_PAGE_OVERLAP",
-  "REVDIFF_COLLAPSED",
-  "REVDIFF_COMPACT",
-  "REVDIFF_COMPACT_CONTEXT",
-  "REVDIFF_CROSS_FILE_HUNKS",
-  "REVDIFF_CROSS_FILE_MOTION",
-  "REVDIFF_STOP_AT_ANNOTATIONS",
-  "REVDIFF_START_AT_CHANGE",
-  "REVDIFF_LINE_NUMBERS",
-  "REVDIFF_BLAME",
-  "REVDIFF_WORD_DIFF",
-  "REVDIFF_FILTER_UNREVIEWED",
-  "REVDIFF_ANNOTATION_MARKER",
-  "REVDIFF_EXIT_CODE_ON_ANNOTATIONS",
-  "REVDIFF_VIM_MOTION",
-  "REVDIFF_CHROMA_STYLE",
-  "REVDIFF_EXCLUDE",
-  "REVDIFF_INCLUDE",
-  "REVDIFF_HISTORY_DIR",
-  "REVDIFF_OUTPUT",
-  "REVDIFF_POST_FLUSH_COMMAND",
-  "REVDIFF_KEYS",
-  "REVDIFF_THEME",
-  "REVDIFF_AUTO_THEME_DARK",
-  "REVDIFF_AUTO_THEME_LIGHT",
-  "REVDIFF_COLOR_ACCENT",
-  "REVDIFF_COLOR_ADD_BG",
-  "REVDIFF_COLOR_ADD_FG",
-  "REVDIFF_COLOR_ANNOTATION",
-  "REVDIFF_COLOR_BORDER",
-  "REVDIFF_COLOR_CURSOR_BG",
-  "REVDIFF_COLOR_CURSOR_FG",
-  "REVDIFF_COLOR_DIFF_BG",
-  "REVDIFF_COLOR_MODIFY_BG",
-  "REVDIFF_COLOR_MODIFY_FG",
-  "REVDIFF_COLOR_MUTED",
-  "REVDIFF_COLOR_NORMAL",
-  "REVDIFF_COLOR_REMOVE_BG",
-  "REVDIFF_COLOR_REMOVE_FG",
-  "REVDIFF_COLOR_SEARCH_BG",
-  "REVDIFF_COLOR_SEARCH_FG",
-  "REVDIFF_COLOR_SELECTED_BG",
-  "REVDIFF_COLOR_SELECTED_FG",
-  "REVDIFF_COLOR_STATUS_BG",
-  "REVDIFF_COLOR_STATUS_FG",
-  "REVDIFF_COLOR_TREE_BG",
-  "REVDIFF_COLOR_WORD_ADD_BG",
-  "REVDIFF_COLOR_WORD_REMOVE_BG",
-  "REVDIFF_CONFIG",
-  "REVDIFF_DESCRIPTION",
-  "REVDIFF_DESCRIPTION_FILE",
-}
 
 local function revdiff_env_override()
   local v = tostring(os.getenv("REX_REVIEW_DIFF_REVDIFF") or "auto"):lower()
+  v = (v:gsub("^%s*(.-)%s*$", "%1"))
   if v == "" or v == "auto" then return "auto" end
   if v == "0" or v == "false" or v == "no" or v == "off" then return "off" end
   if v == "1" or v == "true" or v == "yes" or v == "on" then return "on" end
-  return "auto"
+  error("invalid REX_REVIEW_DIFF_REVDIFF value: " .. v, 0)
 end
 
+-- Probe once for an absolute, executable path. A shell function or alias is
+-- not a usable binary: requiring [ -x ] rejects it instead of fabricating a
+-- bogus path by prefixing pwd.
 local function revdiff_probe()
-  local r, err = rex.exec({ "sh", "-c", "command -v revdiff" })
-  if r == nil then return nil end
-  if not r.ok or trim(r.stdout) == "" then return nil end
+  local r = rex.exec({
+    "sh",
+    "-c",
+    'p=$(command -v revdiff 2>/dev/null); [ -n "$p" ] && [ -x "$p" ] && printf "%s" "$p"',
+  })
+  if r == nil or not r.ok then return nil end
   local bin = trim(r.stdout)
-  -- Resolve to an absolute path so the terminal block's sh -c finds it even if
-  -- the block's PATH differs from the probe's.
-  if bin:sub(1, 1) ~= "/" then
-    local r2 = rex.exec({ "sh", "-c", "command -v " .. shell_quote(bin) })
-    if r2 ~= nil and r2.ok and trim(r2.stdout) ~= "" then
-      bin = trim(r2.stdout)
-    end
-    if bin:sub(1, 1) ~= "/" then
-      local r3 = rex.exec({ "sh", "-c", "pwd" })
-      if r3 ~= nil and r3.ok then bin = trim(r3.stdout) .. "/" .. bin end
-    end
-  end
+  if bin == "" or bin:sub(1, 1) ~= "/" then return nil end
   return bin
 end
 
@@ -638,18 +669,14 @@ local function read_file_text(path, tolerate_missing)
 end
 
 local function touch_empty_ini(dir)
-  local r = rex.exec({ "sh", "-c", "echo '' > " .. shell_quote(dir .. "/empty.ini") })
+  -- Truncation only: a genuinely empty file, not echo's newline byte.
+  local r = rex.exec({ "sh", "-c", ": > " .. shell_quote(dir .. "/empty.ini") })
   return r ~= nil and r.ok
 end
 
-local function scrub_env_prefix()
-  local args = {}
-  for _, name in ipairs(REVDIFF_ENV_SCRUB) do
-    args[#args + 1] = "-u " .. name
-  end
-  return "env " .. table.concat(args, " ")
-end
-
+-- One `env` process: unset every REVDIFF_* variable the shell environment
+-- carries (a maintained allowlist would silently drift as revdiff adds
+-- variables) and set the one variable the review needs.
 local function revdiff_block_command(dir, bin)
   local spool = dir .. "/spool.diff"
   local rc = dir .. "/rc"
@@ -657,28 +684,47 @@ local function revdiff_block_command(dir, bin)
   local errlog = dir .. "/err.log"
   local ini = dir .. "/empty.ini"
   local hist = dir .. "/history"
-  local scrub = scrub_env_prefix()
-  return table.concat({
-    scrub,
-    "env REVDIFF_EXIT_CODE_ON_ANNOTATIONS=true",
-    shell_quote(bin) .. " --stdin --stdin-name=review.diff",
+  local cmd = table.concat({
+    -- POSIX-safe dynamic scrub: enumerate current REVDIFF_* names and unset
+    -- each via one env -u invocation. No GNU extensions, no eval.
+    -- Unquoted $(...) is intentional: word splitting is required so each
+    -- "-u NAME" becomes a separate argument.
+    "env $(for v in $(env | sed -n 's/^\\(REVDIFF_[^=][^=]*\\)=.*/\\1/p'); do "
+      .. "printf ' -u %s' \"$v\"; done) "
+      .. "REVDIFF_EXIT_CODE_ON_ANNOTATIONS=true "
+      .. shell_quote(bin)
+      .. " --stdin --stdin-name=review.diff",
     "--config=" .. shell_quote(ini),
     "--history-dir=" .. shell_quote(hist),
     "--output=" .. shell_quote(ann),
     "-- < " .. shell_quote(spool),
     "2>" .. shell_quote(errlog),
-  }, " ") .. "; rc=$?; printf '%s' \"$rc\" > " .. shell_quote(rc)
+  }, " ")
+  -- The rc sentinel is written via a temp file + rename so a poller can never
+  -- observe a torn (partial) exit code.
+  return cmd
+    .. "; rc=$?; printf '%s' \"$rc\" > "
+    .. shell_quote(rc)
+    .. ".tmp && mv "
+    .. shell_quote(rc)
+    .. ".tmp "
+    .. shell_quote(rc)
 end
 
-local start_cleanup_helper -- assigned below script_path/command_argv are defined
-
-local function open_revdiff_review(config, stops, digest, bin, generation)
+local function open_revdiff_review(config, digest, bin, generation)
   if config.anchor_id == nil then error("review requires the originating Rex block", 0) end
 
-  local plain = config.plain or ""
+  local window_id = window_of_block(config.anchor_id)
+  if window_id == nil then error("could not resolve originating window", 0) end
 
   local dir, dir_err = tmp_dir()
   if dir == nil then error(dir_err, 0) end
+
+  local plain = build_plain({ raw = config.plain or "" })
+  if plain == "" then
+    tmp_cleanup(dir)
+    error("revdiff review has no plain diff to display", 0)
+  end
 
   local ok_write, spool_err = write_spool(dir, plain)
   if not ok_write then
@@ -705,7 +751,7 @@ local function open_revdiff_review(config, stops, digest, bin, generation)
   -- while the surrounding layout stays visible behind it. Closing the block
   -- (quit or helper) closes the layer with it.
   local created, err = rex.session.new_layer({
-    window_id = window_of_block(config.anchor_id),
+    window_id = window_id,
     bounds = { x = 0.08, y = 0.06, w = 0.84, h = 0.88 },
     focus = true,
     layout = layout,
@@ -727,7 +773,7 @@ local function open_revdiff_review(config, stops, digest, bin, generation)
   -- A label RPC failure after the split exists must not strand the temp dir
   -- or the running block; close and clean up, then rethrow the original.
   local ok_label, label_err =
-    pcall(set_review_label, review_id, display_label(config, generation, digest) .. " · revdiff")
+    pcall(set_review_label, review_id, display_label(config, generation, digest, "revdiff"))
   if not ok_label then
     rex.call("block.close", { block_id = review_id, session_id = rex.session_id })
     tmp_cleanup(dir)
@@ -792,20 +838,41 @@ local function open_revdiff_review(config, stops, digest, bin, generation)
   }
 end
 
+-- Parse the fixed display-label grammar. States ("refresh error", "render
+-- error", "rendering", "revdiff") are matched ONLY at the end of the label,
+-- after the digest; matching them anywhere let a user label containing
+-- " · rendering" permanently stall the watcher.
 local function parse_display_label(text)
-  local base, scope, view, generation, digest =
-    tostring(text):match("^(.-) · ([0-9a-f]+) · (.-) · R(%d+) ([0-9a-f]+)")
+  text = tostring(text)
+  -- Greedy base (.*) anchors on the last valid grammar boundary. Lazy (.-)
+  -- can misparse labels containing hex tokens: "foo · abcdef · ..." would
+  -- match scope="abcdef" instead of the real scope later in the label.
+  local base, scope, view, generation, digest, rest =
+    text:match("^(.*) · ([0-9a-f]+) · (.-) · R(%d+) ([0-9a-f]+)(.*)$")
   if base == nil or (view ~= "full" and not view:match("^D%d+$")) then return nil end
+  -- rest is "" (no state) or " · <state>"; exactly one state is allowed.
+  local state = rest:match("^ · (.*)$")
+  if state == nil and rest ~= "" then return nil end
+  if
+    state ~= nil
+    and state ~= ""
+    and state ~= "refresh error"
+    and state ~= "render error"
+    and state ~= "rendering"
+    and state ~= "revdiff"
+  then
+    return nil
+  end
   return {
     base = base,
     scope = scope,
     view = view,
     generation = tonumber(generation),
     digest = digest,
-    refresh_error = tostring(text):match(" · refresh error") ~= nil,
-    render_error = tostring(text):match(" · render error") ~= nil,
-    pending = tostring(text):match(" · rendering") ~= nil,
-    is_revdiff = tostring(text):match(" · revdiff") ~= nil,
+    refresh_error = state == "refresh error",
+    render_error = state == "render error",
+    pending = state == "rendering",
+    is_revdiff = state == "revdiff",
   }
 end
 
@@ -848,6 +915,8 @@ local function command_argv(config, mode)
   }
   if config.staged then table.insert(argv, "staged=true") end
   if config.rev then table.insert(argv, "rev=" .. config.rev) end
+  -- config.stop is pre-validated (positive integer) or nil; the raw argument
+  -- must never be forwarded unvalidated.
   if config.stop then table.insert(argv, "stop=" .. config.stop) end
   if config.untracked then table.insert(argv, "untracked=true") end
   return argv
@@ -863,9 +932,14 @@ start_cleanup_helper = function(dir, block_id)
 end
 
 local function open_pager(config, generation, digest)
+  -- total_columns may come from the anchor alone (fresh open) or from the
+  -- anchor plus an existing review (replacement). Callers pass the combined
+  -- width so a replacement is not sized against the still-narrow anchor.
   local anchor_size = terminal_size(config.anchor_id)
   if anchor_size == nil then return nil, "could not read originating pane size" end
-  local ratio, ratio_err = size_ratio(anchor_size.columns)
+  local total_columns = anchor_size.columns
+  if config.review_columns then total_columns = total_columns + config.review_columns end
+  local ratio, ratio_err = size_ratio(total_columns)
   if ratio == nil then return nil, ratio_err end
 
   local argv = command_argv(config, "render")
@@ -898,8 +972,14 @@ local function open_pager(config, generation, digest)
     return nil, "session.disown_block failed: " .. disown_err
   end
   -- Keep manifest queries pointed at this review while mode=render waits for
-  -- the applied terminal width and its own capture.
-  set_review_label(block_id, display_label(config, generation, digest) .. " · rendering")
+  -- the applied terminal width and its own capture. A label RPC failure must
+  -- not strand the split: close it and report the error like the revdiff path.
+  local ok_label, label_err =
+    pcall(set_review_label, block_id, display_label(config, generation, digest, "rendering"))
+  if not ok_label then
+    rex.call("block.close", { block_id = block_id, session_id = rex.session_id })
+    return nil, "could not label review block: " .. tostring(label_err)
+  end
   return block_id, nil
 end
 
@@ -921,7 +1001,10 @@ if mode == "render" then
   local expected_digest = assert(rex.args.expected_digest, "render requires expected_digest")
 
   local function render_error(message)
-    set_review_label(
+    -- The block may already be closed (user q, watcher replacement); a label
+    -- RPC failure here must not replace the real error message.
+    pcall(
+      set_review_label,
       rex.block_id,
       display_label(config, generation, expected_digest, "render error")
     )
@@ -958,29 +1041,44 @@ if mode == "render" then
     render_error(stops)
     return
   end
-  set_review_label(rex.block_id, display_label(config, generation, captured.digest))
+  -- Validate before any label update or output: stop=0 or a non-numeric stop
+  -- must fail the render, not slip past the #stops check below.
+  local stop_ok, stop_value = pcall(validate_stop, config.stop)
+  if not stop_ok then
+    render_error(stop_value)
+    return
+  end
+  config.stop = stop_value
   if config.stop ~= nil and config.stop > #stops then
+    -- Set the final label before returning so the watcher doesn't stall
+    -- on visible.pending when the diff shrinks between main's check and render's capture.
+    set_render_final_label(config, generation, captured.digest)
     io.write("D" .. config.stop .. " is not present in this generation.\n")
     return
   end
+  set_render_final_label(config, generation, captured.digest)
   io.write(render_snapshot(config, stops, generation, captured.digest))
   return
 end
 
 if mode == "watch" then
   local config = config_from_args()
+  config.stop = validate_stop(config.stop)
   local review_id = assert(rex.args.block, "watch requires block")
   local pager_ids = { [review_id] = true }
   local expected_scope = scope_key(config)
   local expected_view = view_name(config)
   local render_retries = 0
   local stopping = false
+  local in_flight = false
+  local replaced = {}
 
   local function shutdown(close_pagers)
     if stopping then return end
     stopping = true
     if close_pagers then
-      for _, block_id in pairs(pager_ids) do
+      -- Iterate keys: pager_ids is a set keyed by block id.
+      for block_id in pairs(pager_ids) do
         rex.call("block.close", { block_id = block_id, session_id = rex.session_id })
       end
     end
@@ -1011,85 +1109,116 @@ if mode == "watch" then
   end
 
   rex.on("block_closed", function(_, ev)
+    -- Ignore closes this watcher initiated for replacement: the new pager is
+    -- already opening (or opened), and shutting down here would destroy it.
+    if replaced[ev.block_id] then return end
     if ev.block_id == review_id then shutdown(true) end
   end)
   rex.on("terminal.child_exited", function(ctx, ev)
-    if pager_ids[ctx.block_id] and ev.exit_code == 0 then shutdown(true) end
+    -- Ignore exits for blocks being replaced; only react to unexpected exits.
+    if not replaced[ctx.block_id] and pager_ids[ctx.block_id] and ev.exit_code == 0 then
+      shutdown(true)
+    end
   end)
 
   rex.every(1, function()
-    if stopping then return end
-    local visible = visible_review()
-    if visible == nil or terminal_size(config.anchor_id) == nil then
-      shutdown(true)
-      return
-    end
-
-    local captured, capture_err = capture_diff(config)
-    if captured == nil then
-      if not visible.refresh_error then
-        set_review_label(
-          review_id,
-          display_label(config, visible.generation, visible.digest, "refresh error")
-        )
+    if stopping or in_flight then return end
+    in_flight = true
+    local ok, err = pcall(function()
+      local visible = visible_review()
+      if visible == nil or terminal_size(config.anchor_id) == nil then
+        shutdown(true)
+        return
       end
-      return
-    end
 
-    -- Capture and parsing can block while q or stop=N replaces the review.
-    -- Recheck instance and scope before changing any layout.
-    if cancelled() then return end
-    visible = visible_review()
-    if visible == nil then
-      shutdown(true)
-      return
-    end
-    if visible.pending then return end
-
-    config.review_id = review_id
-    if digest_key(captured.digest) == visible.digest and not visible.render_error then
-      render_retries = 0
-      if visible.refresh_error then
-        set_review_label(review_id, display_label(config, visible.generation, visible.digest))
+      local captured, capture_err = capture_diff(config)
+      if captured == nil then
+        rex.log("warn", "watch capture failed: " .. tostring(capture_err))
+        if not visible.refresh_error then
+          pcall(
+            set_review_label,
+            review_id,
+            display_label(config, visible.generation, visible.digest, "refresh error")
+          )
+        end
+        return
       end
-      clamp_review_width(config)
-      return
-    end
 
-    local ok = pcall(parse_stops, captured.raw)
-    if not ok then
-      if not visible.refresh_error then
-        set_review_label(
-          review_id,
-          display_label(config, visible.generation, visible.digest, "refresh error")
-        )
+      -- Capture and parsing can block while q or stop=N replaces the review.
+      -- Recheck instance and scope before changing any layout.
+      if cancelled() then return end
+      visible = visible_review()
+      if visible == nil then
+        shutdown(true)
+        return
       end
-      return
-    end
-    if cancelled() then return end
+      if visible.pending then return end
 
-    if visible.render_error then
-      render_retries = render_retries + 1
-      if render_retries >= 4 then
+      config.review_id = review_id
+      -- Labels carry no column metadata; read the live review size so a
+      -- replacement is sized against anchor + review, not the narrow anchor.
+      local review_size = terminal_size(review_id)
+      config.review_columns = review_size ~= nil and review_size.columns or nil
+      if digest_key(captured.digest) == visible.digest and not visible.render_error then
+        render_retries = 0
+        if visible.refresh_error then
+          pcall(
+            set_review_label,
+            review_id,
+            display_label(config, visible.generation, visible.digest)
+          )
+        end
+        clamp_review_width(config)
+        return
+      end
+
+      local ok_parse, stops_or_err = pcall(parse_stops, captured.raw)
+      if not ok_parse then
+        rex.log("warn", "watch parse failed: " .. tostring(stops_or_err))
+        if not visible.refresh_error then
+          pcall(
+            set_review_label,
+            review_id,
+            display_label(config, visible.generation, visible.digest, "refresh error")
+          )
+        end
+        return
+      end
+      if cancelled() then return end
+
+      if visible.render_error then
+        render_retries = render_retries + 1
+        if render_retries >= 4 then
+          shutdown(false)
+          return
+        end
+      else
+        render_retries = 0
+      end
+      local next_generation = visible.generation + 1
+      if visible.render_error and digest_key(captured.digest) == visible.digest then
+        next_generation = visible.generation
+      end
+
+      local old_id = review_id
+      replaced[old_id] = true
+      -- Remove from pager_ids BEFORE closing to prevent child_exited race.
+      pager_ids[old_id] = nil
+      rex.call("block.close", { block_id = old_id, session_id = rex.session_id })
+      local new_id, open_err = open_pager(config, next_generation, captured.digest)
+      if new_id == nil then
+        rex.log("warn", "watch replacement failed: " .. tostring(open_err))
         shutdown(false)
         return
       end
-    else
-      render_retries = 0
+      pager_ids[new_id] = true
+      pager_ids[old_id] = nil
+      review_id = new_id
+    end)
+    in_flight = false
+    if not ok then
+      rex.log("warn", "watch iteration failed: " .. tostring(err))
     end
-    local next_generation = visible.generation + 1
-    if visible.render_error and digest_key(captured.digest) == visible.digest then
-      next_generation = visible.generation
-    end
-
-    rex.call("block.close", { block_id = review_id, session_id = rex.session_id })
-    local new_id = open_pager(config, next_generation, captured.digest)
-    if new_id == nil then
-      shutdown(false)
-      return
-    end
-    pager_ids[new_id] = true
-    review_id = new_id
   end)
   return
 end
@@ -1156,15 +1285,14 @@ end
 
 local config = config_from_args()
 config.anchor_id = rex.block_id
-config.stop = validate_stop(rex.args.stop)
+config.stop = validate_stop(config.stop)
 local review = find_review(config.label)
-local requested_scope = scope_id(config)
 local requested_view = view_name(config)
 local same_scope = review ~= nil and review.scope == scope_key(config)
 
 local captured, capture_err = capture_diff(config)
 if captured == nil then error(capture_err, 0) end
-config.plain = captured.plain
+config.plain = captured.raw
 local ok, stops = pcall(parse_stops, captured.raw)
 if not ok then error(tostring(stops), 0) end
 
@@ -1218,17 +1346,21 @@ end
 
 -- Only an exact scope+view match is reusable. In particular, reopening a
 -- stopped view without stop restores the full diff instead of doing nothing.
--- Reuse is only valid when both the live review and the selected backend are
--- the less pager for the same scope+view: the watcher guarantees a less pager
--- tracks the newest capture. A revdiff review is a blocking single-shot
--- session with no live refresh and possibly unsaved annotations, so it can
--- never be "reused"; a revdiff request always takes the blocking open path,
--- replacing a stale review if one exists.
+-- Reuse is only valid when the live review is a healthy less pager for the
+-- same scope+view: the watcher guarantees a less pager tracks the newest
+-- capture. A revdiff review is a blocking single-shot session with no live
+-- refresh and possibly unsaved annotations, so it can never be "reused"; a
+-- revdiff request always takes the blocking open path, replacing a stale
+-- review if one exists. A review in the "render error" state is broken too:
+-- reusing it would strand the user on a dead error pane instead of repairing.
 local existing_is_revdiff = review ~= nil and review.is_revdiff == true
+local existing_is_broken = review ~= nil and review.render_error == true
 if
   same_scope
+  and review ~= nil
   and review.view == requested_view
   and not existing_is_revdiff
+  and not existing_is_broken
   and backend == "less"
 then
   local result = manifest(projected_generation(), captured.digest)
@@ -1243,14 +1375,27 @@ if config.stop ~= nil and config.stop > #stops then
 end
 if config.anchor_id == nil then error("review requires the originating Rex block", 0) end
 
--- A changed scope or view requires a new pager and watcher.
+-- A changed scope or view requires a new pager and watcher. Close the old
+-- review only after the new one is validated: block.close restores the
+-- anchor width asynchronously, so opening first avoids sizing the replacement
+-- against a still-narrow anchor and never destroys a healthy review when the
+-- replacement cannot open.
+local existing_review_columns
 if review ~= nil then
-  rex.call("block.close", { block_id = review.block_id, session_id = rex.session_id })
+  local review_size = terminal_size(review.block_id)
+  if review_size ~= nil then existing_review_columns = review_size.columns end
 end
 local next_generation = review ~= nil and review.generation + 1 or 1
 
 if backend == "revdiff" then
-  local opened = open_revdiff_review(config, stops, captured.digest, revdiff_bin, next_generation)
+  -- Close the old review BEFORE opening revdiff: open_revdiff_review blocks
+  -- until the review closes, so leaving the old pane (and its watcher) alive
+  -- during the entire revdiff session would cause "more than one review"
+  -- errors when the watcher polls find_review.
+  if review ~= nil then
+    rex.call("block.close", { block_id = review.block_id, session_id = rex.session_id })
+  end
+  local opened = open_revdiff_review(config, captured.digest, revdiff_bin, next_generation)
   local revdiff_result = manifest(next_generation, captured.digest)
   revdiff_result.block_id = opened.block_id
   revdiff_result.anchor_id = config.anchor_id
@@ -1261,8 +1406,17 @@ if backend == "revdiff" then
   return revdiff_result
 end
 
+-- Sizing: when replacing an existing review, the anchor is still narrow (the
+-- old review occupies the other side); total width is anchor + old review so
+-- the ratio is computed against the combined window, not the shrunken anchor.
+if existing_review_columns then
+  config.review_columns = existing_review_columns
+end
 local review_id, open_err = open_pager(config, next_generation, captured.digest)
-if review_id == nil then error(open_err, 0) end
+if review_id == nil then
+  config.review_columns = nil
+  error(open_err, 0)
+end
 
 local watch_argv = command_argv(config, "watch")
 table.insert(watch_argv, "anchor=" .. config.anchor_id)
@@ -1272,6 +1426,12 @@ local watcher, watch_err =
 if watcher == nil then
   rex.call("block.close", { block_id = review_id, session_id = rex.session_id })
   error("could not start live review: " .. tostring(watch_err), 0)
+end
+
+-- The replacement pager is open and its watcher is running; only now is it
+-- safe to close the old review.
+if review ~= nil then
+  rex.call("block.close", { block_id = review.block_id, session_id = rex.session_id })
 end
 
 local result = manifest(next_generation, captured.digest)
