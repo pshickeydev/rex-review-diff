@@ -1,0 +1,27 @@
+name: teal
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install prerequisite tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential git jq curl ca-certificates \
+            lua5.1 liblua5.1-0-dev luajit libluajit-5.1-dev luarocks
+
+      - name: Install pinned Teal build rocks
+        run: luarocks --lua-version=5.1 --tree "$PWD/.luarocks" make rex-review-diff-dev-1.rockspec
+
+      - name: Verify generated Lua and behavior
+        run: |
+          eval "$(luarocks --lua-version=5.1 --tree "$PWD/.luarocks" path)"
+          export PATH="$PWD/.luarocks/bin:$PATH"
+          SKIP_REX=1 scripts/check-build.sh

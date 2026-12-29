@@ -1,14 +1,12 @@
-local source = debug.getinfo(1, "S").source
+local source: any = debug.getinfo(1, "S").source
 local path = source:sub(1, 1) == "@" and source:sub(2) or source
 local tests_dir = path:match("^(.*)/[^/]+$") or "."
 local root = tests_dir:match("^(.*)/[^/]+$") or "."
-package.path = root
-  .. "/lua/?.lua;"
-  .. root
-  .. "/lua/?/init.lua;"
-  .. root
-  .. "/?.lua;"
-  .. package.path
+package.path = table.concat({
+  root .. "/?.lua",
+  root .. "/?/init.lua",
+  package.path,
+}, ";")
 
 local helpers = require("tests.helpers")
 require("tests.core_test")

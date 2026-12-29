@@ -1,70 +1,86 @@
 # Instructions for AI agents and contributors
 
-This repository contains a thin Rex Lua entrypoint, `review-diff.lua`, runtime
-modules under `lua/rex_review_diff/`, regressions under `tests/`, and
-`stylua.toml`.
+This repository contains a Teal entrypoint, `src/review-diff.tl`, runtime
+modules under `src/rex_review_diff/`, regressions under `src/tests/`, Cyan
+configuration in `tlconfig.lua`, a development rockspec, and `stylua.toml` for
+Lua configuration files.
 
 ## Project overview
 
 The application opens the pending git ref/index/working-tree diff in a tiled
 split beside the originating Rex block. Every hunk has a visible `D<n>` marker.
-The entrypoint resolves sibling modules relative to its own absolute path.
-`app.lua` owns mode dispatch, `config.lua`/`git.lua` own arguments and capture,
-`diff.lua`/`labels.lua` contain pure parsing/formatting, `rex_adapter.lua` owns
-Rex RPC traversal, and `viewer.lua`/`revdiff.lua`/`watcher.lua` own their
-respective lifecycles. Modules return tables and do not dispatch modes when
-loaded. The application displays only the requested scope; it never certifies
-approval or controls commit readiness.
+The generated entrypoint resolves sibling modules relative to its own absolute
+path. `app.tl` owns mode dispatch, `config.tl`/`git.tl` own arguments and
+capture, `diff.tl`/`labels.tl` contain pure parsing/formatting,
+`rex_adapter.tl` owns Rex RPC traversal, and `viewer.tl`/`revdiff.tl`/
+`watcher.tl` own their respective lifecycles. Modules return tables and do not
+dispatch modes when loaded. The application displays only the requested scope;
+it never certifies approval or controls commit readiness.
 A detached local `rex do` watcher keeps live state in memory and refreshes the
-`rex do ... mode=render | less -R` pager pipeline. Deploy `review-diff.lua`
-with the sibling `lua/` directory. There is no build step and no dependency
-beyond the Rex server, `git`, `less`, `sh`, and `pwd`. It does not
-depend on any particular agent program. The less viewer creates no temporary
-files or directories. The optional revdiff backend (`REX_REVIEW_DIFF_REVDIFF`,
-see README) creates one short-lived private temp dir per review. Cleanup is
+`rex do ... mode=render | less -R` pager pipeline. Set up the prerequisites in
+README.md, explicitly install the development rockspec, and load its environment
+before running `cyan build --update-all` after source changes; generated `build/`
+is gitignored. Runtime dependencies are the Rex server, `git`, `less`, `sh`, and
+`pwd`; Cyan, Teal, LuaRocks, LuaJIT, and PUC Lua are build/test prerequisites.
+The application does not depend on any particular agent program. The less viewer
+creates no temporary files or directories. The optional revdiff backend
+(`REX_REVIEW_DIFF_REVDIFF`, see
+README) creates one short-lived private temp dir per review. Cleanup is
 attempted on every handled path and failures are logged; it is not vendored or
 pinned.
 
 ## Commands
 
 ```sh
-# Format
-stylua .
+# After setting up the README prerequisites, install and load pinned build rocks
+luarocks --lua-version=5.1 --tree "$PWD/.luarocks" make rex-review-diff-dev-1.rockspec
+eval "$(luarocks --lua-version=5.1 --tree "$PWD/.luarocks" path)"
+export PATH="$PWD/.luarocks/bin:$PATH"
 
-# Check formatting
-stylua --check .
+# Format Lua configuration only; StyLua does not parse Teal
+stylua tlconfig.lua rex-review-diff-dev-1.rockspec
+stylua --check tlconfig.lua rex-review-diff-dev-1.rockspec
 
-# Test
-lua tests/run.lua
-# Or: luajit tests/run.lua
+# Full declaration, build, load, dual-interpreter test, and capture gate
+scripts/check-build.sh
 
-# From another repository, use the absolute script path
+# Serverless CI only: omit live Rex fixture captures explicitly
+SKIP_REX=1 scripts/check-build.sh
+
+# From another repository, use the absolute generated entrypoint
 cd /path/to/project
-rex do /path/to/rex-review-diff/review-diff.lua
+rex do /path/to/rex-review-diff/build/review-diff.lua
 
 # Or from here with dir=
-rex do ./review-diff.lua dir=/path/to/project
+rex do ./build/review-diff.lua dir=/path/to/project
 ```
 
-The correctness contract is behavioral and has focused Lua regressions in
-`tests/`: bad `rev` or a `--cached` range must fail before the existing review
-split is touched; refresh must not move calling-pane focus; `stop=N` replaces
-only after validation; `q`
-and stale watcher cancellation must close all of that watcher's pagers.
-Tests assert consumer-visible behavior and side effects rather than internal RPC
-sequences. Render/pager and revdiff open-error regressions live in
-`tests/viewer_test.lua` and
-`tests/revdiff_open_test.lua`.
+The correctness contract is behavioral and has focused Teal regressions in
+`src/tests/`: bad `rev` or a `--cached` range must fail before the existing
+review split is touched; refresh must not move calling-pane focus; `stop=N`
+replaces only after validation; `q` and stale watcher cancellation must close
+all of that watcher's pagers. Tests assert consumer-visible behavior and side
+effects rather than internal RPC sequences. Render/pager and revdiff open-error
+regressions live in `src/tests/viewer_test.tl` and
+`src/tests/revdiff_open_test.tl`.
 The public modes are only `diff` and `list`; `render`, `watch`, and `cleanup`
 are internal.
 There are no approval, verification, staging, commit, or push controls.
 
 ## Invariants
 
-- Rex runs Lua 5.1: no `goto`, no integer division.
-- The entrypoint resolves runtime modules relative to its own path. Modules
-  return tables and must not execute mode dispatch when required; internal
-  `rex do` commands continue to use the absolute entrypoint path.
+- Rex runs Lua 5.1: no `goto`, no integer division. Generated output is checked
+  with PUC Lua 5.1 `luac -p` and scanned for `goto`, unexpected `bit32`, and
+  `compat53` dependencies.
+- `src/` contains canonical Teal sources; `build/` is disposable, gitignored
+  output and is never hand-edited. Contributors and CI set up the documented
+  prerequisites and run `scripts/check-build.sh` from a clean checkout. Tests
+  require both LuaJIT and PUC Lua 5.1; `LUAJIT`, `LUA51`, and `LUAC51` override
+  their executable paths. Live fixture captures require `rex ls` and Git
+  2.98.0; only serverless CI may set `SKIP_REX=1` to omit them.
+- The generated entrypoint resolves runtime modules relative to its own path.
+  Modules return tables and must not execute mode dispatch when required;
+  internal `rex do` commands continue to use the absolute generated entrypoint.
 - Backend selection is per-process and env-controlled. `REX_REVIEW_DIFF_REVDIFF=0`
   forces the less path; `=1` forces revdiff and fails when it is missing;
   unset/auto selects revdiff when installed and falls back to less otherwise.
@@ -131,7 +147,10 @@ There are no approval, verification, staging, commit, or push controls.
 
 ## Style
 
-Formatting is pinned by `stylua.toml` (2-space indent, double quotes,
-`syntax = "Lua51"`, one-line guards preserved via
-`collapse_simple_statement = "Input"`). Run `stylua .` and `lua tests/run.lua`
-before committing.
+Lua configuration formatting is pinned by `stylua.toml` (2-space indent, double
+quotes, `syntax = "Lua51"`, one-line guards preserved via
+`collapse_simple_statement = "Input"`). Run
+`stylua tlconfig.lua rex-review-diff-dev-1.rockspec` and
+`stylua --check tlconfig.lua rex-review-diff-dev-1.rockspec`. StyLua does not
+parse Teal; maintain `.tl` files manually with the same broad layout and rely on
+Cyan warnings and type checks. Run `scripts/check-build.sh` before committing.

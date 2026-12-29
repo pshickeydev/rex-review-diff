@@ -2,6 +2,7 @@ local t = require("tests.helpers")
 local diff = require("rex_review_diff.diff")
 local labels = require("rex_review_diff.labels")
 local viewer = require("rex_review_diff.viewer")
+local types = require("rex_review_diff.types")
 
 t.test("label round-trip preserves delimiters and state", function()
   local base = "review · abcdef · rendering"
@@ -13,7 +14,7 @@ t.test("label round-trip preserves delimiters and state", function()
     "abcdef1234567890",
     labels.STATE_RENDERING
   )
-  local parsed = labels.parse_display_label(formatted)
+  local parsed = labels.parse_display_label(formatted) as types.ParsedLabel
   t.eq(parsed.base, base)
   t.eq(parsed.scope, "0123456789ab")
   t.eq(parsed.view, "D12")
@@ -99,5 +100,5 @@ t.test("pane ratios preserve the calling pane minimum", function()
   t.eq(diff_columns, 60)
   ratio, err = viewer.size_ratio(60)
   t.eq(ratio, nil)
-  t.eq(err:find("pane is too narrow", 1, true) ~= nil, true)
+  t.eq((err as string):find("pane is too narrow", 1, true) ~= nil, true)
 end)

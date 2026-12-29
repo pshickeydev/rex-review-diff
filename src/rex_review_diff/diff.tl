@@ -1,23 +1,29 @@
+local types = require("rex_review_diff.types")
 local util = require("rex_review_diff.util")
 
 local M = {}
 
-local function parse_range(range_str)
-  if range_str == nil or range_str == "" then return 0, 0 end
-  local start_str, count_str = range_str:match("^(%-?%d+),(%d+)$")
+local function parse_range(range_str?: string): number, number
+  if not range_str or range_str == "" then return 0, 0 end
+  local range_pattern <const> = "^(%-?%d+),(%d+)$"
+  local start_str, count_str = range_str:match(range_pattern)
   if count_str == nil then
     start_str = range_str:match("^(%-?%d+)$")
     count_str = "1"
   end
-  return tonumber(start_str) or 0, tonumber(count_str) or 0
+  local start_number: number | nil = nil
+  if start_str then start_number = tonumber(start_str) end
+  local count_number: number | nil = nil
+  if count_str then count_number = tonumber(count_str) end
+  return start_number or 0, count_number or 0
 end
 
 -- Git C-quotes paths with special characters: whole path wrapped in "..."
 -- with \NNN octal and \t \n \r \a \v \b \f \e \" \\ escapes. Unquoted paths
 -- must be returned verbatim; running escape handling over them corrupted
 -- literal backslashes ("a\\b" became "ab").
-local function decode_path(raw, strip_prefix)
-  if raw == nil then return nil end
+local function decode_path(raw?: string, strip_prefix?: boolean): string | nil
+  if not raw then return nil end
   -- Detect quoting and strip surrounding quotes; only decode escapes if quoted
   local was_quoted = raw:sub(1, 1) == '"' and raw:sub(-1) == '"'
   if was_quoted then
@@ -33,20 +39,21 @@ local function decode_path(raw, strip_prefix)
     return raw
   end
   -- Decode escapes (only for quoted paths)
-  local controls = { t = 9, n = 10, r = 13, a = 7, v = 11, b = 8, f = 12, e = 27 }
-  local out = {}
+  local controls: {string:integer} = { t = 9, n = 10, r = 13, a = 7, v = 11, b = 8, f = 12, e = 27 }
+  local out: {string} = {}
   local i = 1
   while i <= #raw do
     local b = raw:sub(i, i)
     if b == "\\" and i < #raw then
       local c = raw:sub(i + 1, i + 1)
-      if controls[c] ~= nil then
-        out[#out + 1] = string.char(controls[c])
+      local control = controls[c]
+      if control ~= nil then
+        out[#out + 1] = string.char(control)
         i = i + 2
       elseif c >= "0" and c <= "7" then
         local oct = raw:match("^(%d%d?%d?)", i + 1)
         if oct ~= nil and #oct <= 3 then
-          out[#out + 1] = string.char(tonumber(oct, 8))
+          out[#out + 1] = string.char(assert(tonumber(oct, 8)))
           i = i + 1 + #oct
         else
           out[#out + 1] = c
@@ -64,7 +71,7 @@ local function decode_path(raw, strip_prefix)
   return table.concat(out)
 end
 
-local function header_path(line)
+local function header_path(line: string): string | nil
   -- Capture with quotes so decode_path can detect and unescape quoted paths
   local new_side = line:match('^diff %-%-git%s+"a/.-"%s+("b/.-")$')
   if new_side ~= nil then return new_side end
@@ -74,7 +81,7 @@ end
 
 -- The +++ header is authoritative for the new-side path. /dev/null means a
 -- deletion; the old side of the --- header then names the deleted file.
-local function new_file_path(line)
+local function new_file_path(line: string): string | nil
   -- Capture with quotes and anchor with $ to avoid truncation at escaped quotes
   local quoted = line:match('^%+%+%+ ("b/.-")$')
   if quoted ~= nil then return quoted end
@@ -83,7 +90,7 @@ local function new_file_path(line)
   return nil
 end
 
-local function old_file_path(line)
+local function old_file_path(line: string): string | nil
   -- Capture with quotes and anchor with $ to avoid truncation at escaped quotes
   local quoted = line:match('^%-%-%- ("a/.-")$')
   if quoted ~= nil then return quoted end
@@ -92,12 +99,21 @@ local function old_file_path(line)
   return nil
 end
 
+local record ParseState
+  stops: {types.Stop}
+  cur: types.Stop | nil
+  cur_file: string | nil
+  file_text: {string}
+  file_had_hunk: boolean
+  stashed_old_path: string | nil
+end
+
 -- ANSI is removed for parsing but retained in the rendered lines. A hunkless
 -- file becomes one stop so binary, rename, and mode-only changes are visible.
 -- One pass handles combined-diff detection, file stops, hunks, and headers;
 -- a separate detection pass previously scanned every line twice.
-function M.parse_stops(diff)
-  local state = {
+function M.parse_stops(diff: string): {types.Stop}
+  local state: ParseState = {
     stops = {},
     cur = nil,
     cur_file = nil,
@@ -107,17 +123,19 @@ function M.parse_stops(diff)
   }
 
   local function push_hunk()
-    if state.cur ~= nil then
-      table.insert(state.stops, state.cur)
+    local current = state.cur
+    if current then
+      table.insert(state.stops, current)
       state.cur = nil
     end
   end
 
   local function file_stop()
     push_hunk()
-    if not state.file_had_hunk and state.cur_file ~= nil then
+    local current_file = state.cur_file
+    if not state.file_had_hunk and current_file then
       table.insert(state.stops, {
-        file = state.cur_file,
+        file = current_file,
         old_start = 0,
         old_count = 0,
         new_start = 0,
@@ -165,13 +183,14 @@ function M.parse_stops(diff)
       state.file_text = {}
       state.file_had_hunk = true
       state.stashed_old_path = nil
-    elseif state.cur ~= nil then
-      table.insert(state.cur.text, raw_line)
+    elseif state.cur then
+      local current = state.cur as types.Stop
+      table.insert(current.text, raw_line)
       local c = line:sub(1, 1)
       if c == "+" then
-        state.cur.adds = state.cur.adds + 1
+        current.adds = current.adds + 1
       elseif c == "-" then
-        state.cur.dels = state.cur.dels + 1
+        current.dels = current.dels + 1
       end
     elseif state.cur_file ~= nil then
       -- For deletions (+++ /dev/null), record the --- old-side path now so
@@ -203,8 +222,8 @@ function M.parse_stops(diff)
   return state.stops
 end
 
-function M.public_stops(stops)
-  local out = {}
+function M.public_stops(stops: {types.Stop}): {types.PublicStop}
+  local out: {types.PublicStop} = {}
   for i, stop in ipairs(stops) do
     out[i] = {
       id = i,
@@ -222,8 +241,8 @@ function M.public_stops(stops)
   return out
 end
 
-function M.build_plain(raw)
-  local out = {}
+function M.build_plain(raw: string): string
+  local out: {string} = {}
   for line in (raw .. "\n"):gmatch("(.-)\r?\n") do
     out[#out + 1] = util.strip_ansi(line)
   end

@@ -19,61 +19,95 @@ the calling program's separate workflow.
 
 ## Requirements
 
-| Dependency | Why it is required |
-| --- | --- |
-| Rex server and `rex` CLI on `PATH` | Session layout, split management, terminal sizing, detached watching, and `rex do` execution. |
-| Lua 5.1 | Runs `review-diff.lua`; Rex supplies it, so no separate Lua installation is needed. |
-| `git` | Captures the patch with `git diff` and hashes its exact bytes with `git hash-object --stdin`. |
-| POSIX `sh` | Runs the `rex do … mode=render | less -R` pager pipeline. |
-| `less` | Provides interactive scrolling, search, colors, and `q` to close the review. |
-| POSIX `pwd` | Resolves a relatively invoked entrypoint to an absolute path for its internal render/watch commands. |
-| `revdiff` (optional) | When installed, opens the review in a floating pane above the caller's window and captures annotations; the less viewer is used when it is absent. |
+Set up these prerequisites before building or running the development checks
+locally. The local scripts do not install interpreters, LuaRocks, or other
+system tools; CI installs its own prerequisites explicitly.
+
+| Prerequisite | Version or setup | Purpose |
+| --- | --- | --- |
+| Rex server and `rex` CLI | Available on `PATH`; a running server for live captures | Session layout, terminal sizing, detached watching, and `rex do` execution. |
+| Lua 5.1 | Supplied by Rex at runtime | Runs generated `build/review-diff.lua`; Teal is not embedded. |
+| LuaRocks | Lua 5.1 support; 3.13.0 tested | Installs the explicitly pinned development rocks. |
+| PUC Lua | 5.1.5, with `lua5.1`, `luac5.1`, and development headers | Generated syntax checks, the PUC test run, and C-rock builds. |
+| LuaJIT | 2.1, with `luajit` on `PATH` | Generated module-load checks and the second test run. |
+| C compiler and `make` | With Lua 5.1 development headers | Builds C rocks such as `luafilesystem` and `luasystem`. |
+| Cyan and Teal | Cyan 0.4.1-1 and Teal 0.24.8-1 from the rockspec | Build-time compiler and build system, installed by the command below. |
+| Git | Any compatible version for normal use; exactly 2.98.0 for fixture digest comparisons | Captures and hashes the exact diff bytes. |
+| `jq` | Available on `PATH` | Development fixture and capture-check scripts. |
+| POSIX `sh`, `pwd`, and `less` | Available on `PATH` | Pager pipeline, path resolution, and the default interactive viewer. |
+| `curl` or `wget`, with CA certificates | As required by the local LuaRocks configuration | Downloads development rocks. |
+| `revdiff` | Optional | Selects the blocking floating-pane reviewer instead of `less`. |
 
 Git, the shell, and `less` are executed directly; the application does not
-require an agent program or agent-specific API. There is no build step or
-installation helper. Deploy `review-diff.lua` together with the sibling `lua/`
-directory; the entrypoint cannot be copied alone. The less viewer creates no
+require an agent program or agent-specific API. After source changes, run
+`cyan build --update-all`. Deploy `build/review-diff.lua` with the sibling
+`rex_review_diff/` directory; the entrypoint cannot be copied alone. `build/`
+and `.luarocks/` are disposable and gitignored. The less viewer creates no
 files, directories, or persistent state; the optional revdiff backend creates
-one short-lived private temp dir for each review.
+one short-lived private temp dir per review.
 
-For contributors, [`stylua`](https://github.com/JohnnyMorganz/StyLua) is also
-required to apply and check the pinned Lua formatting: `stylua .` and `stylua --check .`.
-Run the regression suite with `lua tests/run.lua` or `luajit tests/run.lua`.
-The tests use fake Git/Rex adapters and do not open viewers or modify the repository.
-Coverage includes ownership, watcher races, render sizing/errors, and revdiff
+For contributors, `scripts/check-build.sh` runs declaration checks, Cyan
+builds, generated syntax/load checks, and all 44 tests under both LuaJIT and
+PUC Lua 5.1. Both interpreters are required. `LUAJIT`, `LUA51`, and `LUAC51`
+can name their absolute paths when the executables are not named `luajit`,
+`lua5.1`, and `luac5.1`. Fixture captures additionally require `jq`, a running
+Rex server, and Git 2.98.0. Serverless CI sets `SKIP_REX=1` explicitly to skip
+only those live captures; local runs probe `rex ls` and fail if the CLI or
+server is unavailable.
+[`stylua`](https://github.com/JohnnyMorganz/StyLua) formats only Lua files,
+such as `stylua tlconfig.lua rex-review-diff-dev-1.rockspec`; it does not parse
+Teal. Teal style is maintained manually and checked by Cyan. Tests use fake
+Git/Rex adapters and do not open viewers or modify the repository. Coverage
+includes ownership, watcher races, render sizing/errors, and revdiff
 open/cleanup failures.
 
 ## Install and run
 
+Install the system prerequisites above, then explicitly install and load the
+pinned development rocks:
+
 ```sh
 git clone https://github.com/pshickeydev/rex-review-diff.git
-rex do /path/to/rex-review-diff/review-diff.lua dir=/path/to/repo
+cd /path/to/rex-review-diff
+luarocks --lua-version=5.1 --tree "$PWD/.luarocks" make rex-review-diff-dev-1.rockspec
+eval "$(luarocks --lua-version=5.1 --tree "$PWD/.luarocks" path)"
+export PATH="$PWD/.luarocks/bin:$PATH"
+cyan build --update-all
+rex do /path/to/rex-review-diff/build/review-diff.lua dir=/path/to/repo
 ```
 
-Run the entrypoint by its absolute path from the target repository, or pass
-`dir=` from elsewhere. Keep `lua/` beside the entrypoint when copying or
-installing it. Nothing is copied into the target repository.
+Repeat the `luarocks make` and environment-loading commands after changing the
+rockspec or starting a fresh shell. These commands install project-local rocks
+only; they do not install or upgrade system prerequisites.
+
+Run the generated entrypoint by its absolute path from the target repository,
+or pass `dir=` from elsewhere. Keep `build/rex_review_diff/` beside the
+entrypoint when copying or installing it. `build/` is generated output; do not
+edit or commit it. Nothing is copied into the target repository.
 
 ## Project layout
 
-- `review-diff.lua` resolves and dispatches the application.
-- `lua/rex_review_diff/` contains the Git, diff, label, Rex, viewer, watcher,
-  revdiff, configuration, and application modules.
-- `tests/` contains the Lua regression suite; it is not needed at runtime.
+- `src/review-diff.tl` is the entrypoint source.
+- `src/rex_review_diff/` contains the Teal runtime modules and shared types.
+- `src/tests/` contains the Teal regression suite.
+- `tlconfig.lua` configures Cyan; `rex-review-diff-dev-1.rockspec` pins the
+  development rocks.
+- `build/` contains generated Lua and is gitignored.
+- `scripts/` contains verification and fixture helpers.
 
 ## Usage
 
 ```sh
-rex do /path/to/rex-review-diff/review-diff.lua
-rex do /path/to/rex-review-diff/review-diff.lua staged=true
-rex do /path/to/rex-review-diff/review-diff.lua untracked=true
-rex do /path/to/rex-review-diff/review-diff.lua rev=HEAD~1
-rex do /path/to/rex-review-diff/review-diff.lua rev=main..HEAD
-rex do /path/to/rex-review-diff/review-diff.lua dir=/path/to/repo
-rex do /path/to/rex-review-diff/review-diff.lua label='My Review'
-rex do /path/to/rex-review-diff/review-diff.lua anchor=block:ORIGINAL stop=3
-rex do /path/to/rex-review-diff/review-diff.lua stop=3
-rex do /path/to/rex-review-diff/review-diff.lua mode=list --json
+rex do /path/to/rex-review-diff/build/review-diff.lua
+rex do /path/to/rex-review-diff/build/review-diff.lua staged=true
+rex do /path/to/rex-review-diff/build/review-diff.lua untracked=true
+rex do /path/to/rex-review-diff/build/review-diff.lua rev=HEAD~1
+rex do /path/to/rex-review-diff/build/review-diff.lua rev=main..HEAD
+rex do /path/to/rex-review-diff/build/review-diff.lua dir=/path/to/repo
+rex do /path/to/rex-review-diff/build/review-diff.lua label='My Review'
+rex do /path/to/rex-review-diff/build/review-diff.lua anchor=block:ORIGINAL stop=3
+rex do /path/to/rex-review-diff/build/review-diff.lua stop=3
+rex do /path/to/rex-review-diff/build/review-diff.lua mode=list --json
 ```
 
 | Argument | Effect |

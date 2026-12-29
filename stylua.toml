@@ -1,9 +1,10 @@
-# Style for this repository, not stylua's defaults. The defaults want tabs and
-# expand every one-line `if x then return end` into three lines. This file
-# wants the opposite: two spaces, and short guard returns on one line.
+# Style for Lua configuration files, not stylua's defaults. The defaults want
+# tabs and expand every one-line `if x then return end` into three lines. This
+# file wants the opposite: two spaces, and short guard returns on one line.
+# StyLua does not parse Teal; do not point it at `.tl` files.
 #
-# Run `stylua .` to format, `stylua --check .` to check. Both read this file;
-# there is no command-line flag needed.
+# Run `stylua tlconfig.lua rex-review-diff-dev-1.rockspec` to format, and
+# `stylua --check tlconfig.lua rex-review-diff-dev-1.rockspec` to check.
 
 indent_type = "Spaces"
 indent_width = 2
@@ -21,6 +22,6 @@ collapse_simple_statement = "Input"
 # literals, turning `os.date("...")` into `os.date "..."`.
 call_parentheses = "Always"
 
-# `syntax = "Lua51"` keeps stylua from applying 5.2+ rules to this file. Rex
-# runs 5.1: no `goto`, no integer division.
+# `syntax = "Lua51"` keeps stylua from applying 5.2+ rules to Lua configuration.
+# Generated runtime output is checked separately with PUC Lua 5.1 `luac -p`.
 syntax = "Lua51"

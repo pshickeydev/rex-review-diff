@@ -1,46 +1,58 @@
-local M = { tests = {} }
+local record M
+  record Test
+    name: string
+    fn: function()
+  end
 
-function M.test(name, fn)
+  tests: {Test}
+end
+
+M.tests = {}
+
+function M.test(name: string, fn: function())
   table.insert(M.tests, { name = name, fn = fn })
 end
 
-local function inspect(value, seen)
+local function inspect(value: any, seen?: {any:boolean}): string
   if type(value) ~= "table" then return tostring(value) end
-  seen = seen or {}
-  if seen[value] then return "<cycle>" end
-  seen[value] = true
-  local keys = {}
-  for key in pairs(value) do
+  local table_value = value as {any:any}
+  local seen_tables: {any:boolean} = seen or {}
+  if seen_tables[value] then return "<cycle>" end
+  seen_tables[value] = true
+  local keys: {string} = {}
+  for key in pairs(table_value) do
     table.insert(keys, tostring(key))
   end
   table.sort(keys)
-  local parts = {}
+  local parts: {string} = {}
   for _, key in ipairs(keys) do
-    local actual_key = key
-    for candidate in pairs(value) do
+    local actual_key: any = key
+    for candidate in pairs(table_value) do
       if tostring(candidate) == key then
         actual_key = candidate
         break
       end
     end
-    table.insert(parts, "[" .. key .. "]=" .. inspect(value[actual_key], seen))
+    table.insert(parts, "[" .. key .. "]=" .. inspect(table_value[actual_key], seen_tables))
   end
   return "{" .. table.concat(parts, ", ") .. "}"
 end
 
-local function same(left, right)
+local function same(left: any, right: any): boolean
   if type(left) ~= type(right) then return false end
   if type(left) ~= "table" then return left == right end
-  for key, value in pairs(left) do
-    if not same(value, right[key]) then return false end
+  local left_table = left as {any:any}
+  local right_table = right as {any:any}
+  for key, value in pairs(left_table) do
+    if not same(value, right_table[key]) then return false end
   end
-  for key in pairs(right) do
-    if left[key] == nil then return false end
+  for key in pairs(right_table) do
+    if left_table[key] == nil then return false end
   end
   return true
 end
 
-function M.eq(actual, expected, message)
+function M.eq(actual: any, expected: any, message?: string)
   if actual ~= expected then
     error(
       (message and (message .. ": ") or "")
@@ -53,7 +65,7 @@ function M.eq(actual, expected, message)
   end
 end
 
-function M.deep_eq(actual, expected, message)
+function M.deep_eq(actual: any, expected: any, message?: string)
   if not same(actual, expected) then
     error(
       (message and (message .. ": ") or "")
@@ -66,7 +78,7 @@ function M.deep_eq(actual, expected, message)
   end
 end
 
-function M.throws(fn, message_part)
+function M.throws(fn: function(...: any): any..., message_part?: string): any
   local ok, err = pcall(fn)
   M.eq(ok, false, "expected an error")
   if message_part ~= nil then
@@ -76,7 +88,7 @@ function M.throws(fn, message_part)
   return err
 end
 
-function M.contains(argv, expected)
+function M.contains(argv: {any}, expected: any): boolean
   for _, value in ipairs(argv) do
     if value == expected then return true end
   end
@@ -85,7 +97,7 @@ end
 
 function M.run()
   for _, test in ipairs(M.tests) do
-    local ok, err = xpcall(test.fn, debug.traceback)
+    local ok, err = xpcall(test.fn as function(...: any): any..., debug.traceback)
     if not ok then
       io.stderr:write("not ok - " .. test.name .. "\n" .. tostring(err) .. "\n")
       os.exit(1)
