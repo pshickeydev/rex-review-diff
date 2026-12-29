@@ -12,8 +12,10 @@ commit readiness.
 A detached local `rex do` watcher keeps live state in memory and refreshes the
 `rex do ... mode=render | less -R` pager pipeline. There is no build step and no
 dependency beyond the Rex server, `git`, `less`, `sh`, and `pwd`. It does not
-depend on any particular agent program. No temporary files or directories are
-created.
+depend on any particular agent program. The less viewer creates no temporary
+files or directories. The optional revdiff backend (`REX_REVIEW_DIFF_REVDIFF`,
+see README) creates one short-lived private temp dir per review, removed on
+every exit path; it is not vendored or pinned.
 
 ## Commands
 
@@ -42,15 +44,36 @@ There are no approval, verification, staging, commit, or push controls.
 ## Invariants
 
 - Rex runs Lua 5.1: no `goto`, no integer division.
+- Backend selection is per-process and env-controlled. `REX_REVIEW_DIFF_REVDIFF=0`
+  forces the less path; `=1` forces revdiff and fails when it is missing;
+  unset/auto selects revdiff when installed and falls back to less otherwise.
+  Empty captures always fall back to less (revdiff would show an empty scratch
+  buffer). `stop=N` is rejected before any viewer opens in revdiff mode.
+- In revdiff mode the script blocks until the review closes (`rex.wait` on
+  `block_closed`), the split is zoomed (`focus=true`, not `focus=false`), and
+  the capture is fed to revdiff via `--stdin` (stdin spool, ANSI stripped).
+  Annotations and the exit code land in a private temp dir (`umask 077` +
+  `mktemp -d`) and are never reused; the temp dir is removed on every handled
+  path. Each revdiff review also starts a detached `mode=cleanup` helper that
+  polls the temp dir's heartbeat and reaps the directory (and closes the
+  review's block) when it goes stale — covering SIGTERM/cancel of the parent.
+  The helper deletes only directories carrying its `.rex-review-diff-cleanup`
+  marker. Reuse only matches a live review of the same backend: the block
+  label carries a `revdiff` marker parsed by `parse_display_label`, and
+  revdiff reviews are never "reused".
+  The manifest's `backend`/`revdiff_available`/`annotated`/`annotations`/`exit_code`
+  fields are synchronization details, not review-approval state.
 - Every individual `git diff --color=always` capture must feed its own parsing,
   rendering, hashing, and manifest. Keep one `git_diff_argv` builder for every
   capture, including approval checks. Accept only Git diff exit codes 0 and 1.
   Hash with `git hash-object --stdin`; never create temporary state.
-- The initial `rex do` is one-shot and exits after creating the split. Live
-  refresh uses `rex.exec.start(..., {detach=true})` to run `mode=watch`; do not
-  add helper scripts, runtime files, or pager-exit waits to the public command.
-- Splits are anchored to the originating Rex block with `focus=false`, whatever
-  program runs there. Ratios are computed from terminal dimensions: target 100
+- The initial `rex do` in less mode is one-shot and exits after creating the
+  split; in revdiff mode it blocks until the review closes (the one sanctioned
+  pager-exit wait). Live refresh uses `rex.exec.start(..., {detach=true})` to
+  run `mode=watch`; do not add helper scripts, runtime files, or additional
+  pager-exit waits to the public command.
+- Less-mode splits are anchored to the originating Rex block with `focus=false`
+  (the revdiff split deliberately takes focus and zooms). Ratios are computed from terminal dimensions: target 100
   diff columns, preserve 60 calling-pane columns, and remember that `ratio`
   belongs to the before/calling side. Gate rendering on the applied dimensions;
   creating the split and receiving its resulting terminal size are asynchronous.

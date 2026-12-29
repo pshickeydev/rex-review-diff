@@ -1,5 +1,8 @@
 -- review-diff.lua — live, addressable Git diffs beside the originating block.
--- No files, directories, or persistent state outside this process are created.
+-- No files, directories, or persistent state outside this process are created
+-- by the less viewer. The optional revdiff backend opens a zoomed full-window
+-- review and creates one short-lived private temp dir that is removed after
+-- the review.
 --
 --   rex do review-diff.lua [dir=DIR] [staged=true] [rev=REV] [label=LABEL]
 --   rex do review-diff.lua stop=3                 -- replace the view with D3
@@ -7,6 +10,11 @@
 --
 -- render runs inside the pager pipeline. watch runs as a detached local rex do
 -- process and keeps its live generation state in memory until less closes.
+--
+-- Backend selection: when revdiff is on PATH it opens a zoomed full-window
+-- review and captures annotations to the manifest; otherwise the less viewer
+-- stays. Override with REX_REVIEW_DIFF_REVDIFF=0 (always less) or =1 (force
+-- revdiff, error if missing).
 
 local LABEL_DEFAULT = "Diff Review"
 local REVIEW_MIN_COLUMNS = 100
@@ -130,6 +138,10 @@ local function capture_untracked(config)
   return table.concat(out), nil
 end
 
+local function strip_ansi(line)
+  return (line:gsub("\27%[[%d;]*m", ""))
+end
+
 local function capture_diff(config)
   local r, err = rex.exec(git_diff_argv(config), { cwd = config.toplevel })
   if r == nil then return nil, "could not run git: " .. tostring(err or "unknown error") end
@@ -144,11 +156,13 @@ local function capture_diff(config)
   end
   local digest, hash_err = hash_text(config, raw)
   if digest == nil then return nil, hash_err end
-  return { raw = raw, digest = digest }, nil
-end
-
-local function strip_ansi(line)
-  return (line:gsub("\27%[[%d;]*m", ""))
+  local plain_capture = {}
+  for line in (raw .. "\n"):gmatch("(.-)\r?\n") do
+    table.insert(plain_capture, strip_ansi(line))
+  end
+  -- Strip ANSI once; the less viewer renders with color, revdiff gets a
+  -- plain unified diff. Keep the raw bytes for the digest.
+  return { raw = raw, plain = table.concat(plain_capture, "\n"), digest = digest }, nil
 end
 
 local function plain_lines(lines)
@@ -437,6 +451,348 @@ local function set_review_label(block_id, label)
   if result == nil then error("could not label review block: " .. tostring(err), 0) end
 end
 
+-- ---------------------------------------------------------------------------
+-- Optional revdiff backend
+--
+-- revdiff is an optional, detected viewer. When present it opens a zoomed
+-- full-window review and captures annotations through a private temp file;
+-- the less viewer remains the default and the hunk-focused path.
+-- ---------------------------------------------------------------------------
+
+local REVDIFF_ENV_SCRUB = {
+  "REVDIFF_STAGED",
+  "REVDIFF_UNTRACKED",
+  "REVDIFF_TREE_WIDTH",
+  "REVDIFF_TAB_WIDTH",
+  "REVDIFF_NO_COLORS",
+  "REVDIFF_NO_STATUS_BAR",
+  "REVDIFF_NO_CONFIRM_DISCARD",
+  "REVDIFF_NO_CONFIRM_RELOAD",
+  "REVDIFF_NO_MOUSE",
+  "REVDIFF_NO_TREE",
+  "REVDIFF_WRAP",
+  "REVDIFF_WRAP_HANG",
+  "REVDIFF_WRAP_INDENT",
+  "REVDIFF_PAGE_OVERLAP",
+  "REVDIFF_COLLAPSED",
+  "REVDIFF_COMPACT",
+  "REVDIFF_COMPACT_CONTEXT",
+  "REVDIFF_CROSS_FILE_HUNKS",
+  "REVDIFF_CROSS_FILE_MOTION",
+  "REVDIFF_STOP_AT_ANNOTATIONS",
+  "REVDIFF_START_AT_CHANGE",
+  "REVDIFF_LINE_NUMBERS",
+  "REVDIFF_BLAME",
+  "REVDIFF_WORD_DIFF",
+  "REVDIFF_FILTER_UNREVIEWED",
+  "REVDIFF_ANNOTATION_MARKER",
+  "REVDIFF_EXIT_CODE_ON_ANNOTATIONS",
+  "REVDIFF_VIM_MOTION",
+  "REVDIFF_CHROMA_STYLE",
+  "REVDIFF_EXCLUDE",
+  "REVDIFF_INCLUDE",
+  "REVDIFF_HISTORY_DIR",
+  "REVDIFF_OUTPUT",
+  "REVDIFF_POST_FLUSH_COMMAND",
+  "REVDIFF_KEYS",
+  "REVDIFF_THEME",
+  "REVDIFF_AUTO_THEME_DARK",
+  "REVDIFF_AUTO_THEME_LIGHT",
+  "REVDIFF_COLOR_ACCENT",
+  "REVDIFF_COLOR_ADD_BG",
+  "REVDIFF_COLOR_ADD_FG",
+  "REVDIFF_COLOR_ANNOTATION",
+  "REVDIFF_COLOR_BORDER",
+  "REVDIFF_COLOR_CURSOR_BG",
+  "REVDIFF_COLOR_CURSOR_FG",
+  "REVDIFF_COLOR_DIFF_BG",
+  "REVDIFF_COLOR_MODIFY_BG",
+  "REVDIFF_COLOR_MODIFY_FG",
+  "REVDIFF_COLOR_MUTED",
+  "REVDIFF_COLOR_NORMAL",
+  "REVDIFF_COLOR_REMOVE_BG",
+  "REVDIFF_COLOR_REMOVE_FG",
+  "REVDIFF_COLOR_SEARCH_BG",
+  "REVDIFF_COLOR_SEARCH_FG",
+  "REVDIFF_COLOR_SELECTED_BG",
+  "REVDIFF_COLOR_SELECTED_FG",
+  "REVDIFF_COLOR_STATUS_BG",
+  "REVDIFF_COLOR_STATUS_FG",
+  "REVDIFF_COLOR_TREE_BG",
+  "REVDIFF_COLOR_WORD_ADD_BG",
+  "REVDIFF_COLOR_WORD_REMOVE_BG",
+  "REVDIFF_CONFIG",
+  "REVDIFF_DESCRIPTION",
+  "REVDIFF_DESCRIPTION_FILE",
+}
+
+local function revdiff_env_override()
+  local v = tostring(os.getenv("REX_REVIEW_DIFF_REVDIFF") or "auto"):lower()
+  if v == "" or v == "auto" then return "auto" end
+  if v == "0" or v == "false" or v == "no" or v == "off" then return "off" end
+  if v == "1" or v == "true" or v == "yes" or v == "on" then return "on" end
+  return "auto"
+end
+
+local function revdiff_probe()
+  local r, err = rex.exec({ "sh", "-c", "command -v revdiff" })
+  if r == nil then return nil end
+  if not r.ok or trim(r.stdout) == "" then return nil end
+  local bin = trim(r.stdout)
+  -- Resolve to an absolute path so the terminal block's sh -c finds it even if
+  -- the block's PATH differs from the probe's.
+  if bin:sub(1, 1) ~= "/" then
+    local r2 = rex.exec({ "sh", "-c", "command -v " .. shell_quote(bin) })
+    if r2 ~= nil and r2.ok and trim(r2.stdout) ~= "" then
+      bin = trim(r2.stdout)
+    end
+    if bin:sub(1, 1) ~= "/" then
+      local r3 = rex.exec({ "sh", "-c", "pwd" })
+      if r3 ~= nil and r3.ok then bin = trim(r3.stdout) .. "/" .. bin end
+    end
+  end
+  return bin
+end
+
+local function select_backend(stops_count, bin)
+  local override = revdiff_env_override()
+  if override == "off" then return "less" end
+  if bin == nil then
+    if override == "on" then return nil, "revdiff not found" end
+    return "less"
+  end
+  if stops_count == 0 then return "less" end
+  return "revdiff"
+end
+
+local function block_exists(block_id)
+  local view = rex.session.view({})
+  if view == nil then return true end -- conservative: treat RPC failure as alive
+  for _, window in ipairs(view.windows or {}) do
+    for _, layer in ipairs(window.layers or {}) do
+      if layer.kind == "tiled" then
+        for _, block in ipairs(layer.blocks or {}) do
+          if block.block_id == block_id then return true end
+        end
+      end
+    end
+  end
+  return false
+end
+
+local function tmp_dir()
+  -- hb holds the parent's latest heartbeat epoch (rewritten each poll loop);
+  -- a detached cleanup helper reaps the dir when it goes stale (the parent was
+  -- cancelled or killed). Date math is `date +%s`/`cat` only: POSIX, no GNU
+  -- stat. The marker gates what the helper may delete: no marker, no removal.
+  local r, err = rex.exec({
+    "sh",
+    "-c",
+    'umask 077 && d=$(mktemp -d) && date +%s > "$d/hb" && '
+      .. 'touch "$d/.rex-review-diff-cleanup" && printf "%s" "$d"',
+  })
+  if r == nil or not r.ok then
+    return nil, "could not create temp dir: " .. tostring(err or (r and r.stderr))
+  end
+  return trim(r.stdout), nil
+end
+
+local function tmp_cleanup(dir)
+  if dir == nil then return end
+  rex.exec({ "sh", "-c", "rm -rf " .. shell_quote(dir) })
+end
+
+local function write_spool(dir, plain)
+  local r, err = rex.exec(
+    { "sh", "-c", "umask 077 && cat > " .. shell_quote(dir .. "/spool.diff") },
+    { stdin = plain }
+  )
+  if r == nil or not r.ok then
+    return nil, "could not write spool: " .. tostring(err or (r and r.stderr))
+  end
+  return true, nil
+end
+
+local function read_file_text(path, tolerate_missing)
+  if tolerate_missing then
+    local r, err = rex.exec({ "sh", "-c", "cat " .. shell_quote(path) .. " 2>/dev/null || true" })
+    if r == nil then return nil, "could not read " .. path .. ": " .. tostring(err) end
+    return r.stdout or "", nil
+  end
+  local r, err = rex.exec({ "sh", "-c", "cat " .. shell_quote(path) })
+  if r == nil then return nil, "could not read " .. path .. ": " .. tostring(err) end
+  if not r.ok or (r.stdout == nil and r.stderr ~= nil and trim(r.stderr) ~= "") then
+    return nil, "could not read " .. path .. ": " .. trim(r.stderr or "")
+  end
+  return r.stdout or "", nil
+end
+
+local function touch_empty_ini(dir)
+  local r = rex.exec({ "sh", "-c", "echo '' > " .. shell_quote(dir .. "/empty.ini") })
+  return r ~= nil and r.ok
+end
+
+local function scrub_env_prefix()
+  local args = {}
+  for _, name in ipairs(REVDIFF_ENV_SCRUB) do
+    args[#args + 1] = "-u " .. name
+  end
+  return "env " .. table.concat(args, " ")
+end
+
+local function revdiff_block_command(dir, bin)
+  local spool = dir .. "/spool.diff"
+  local rc = dir .. "/rc"
+  local ann = dir .. "/annotations.md"
+  local errlog = dir .. "/err.log"
+  local ini = dir .. "/empty.ini"
+  local hist = dir .. "/history"
+  local scrub = scrub_env_prefix()
+  return table.concat({
+    scrub,
+    "env REVDIFF_EXIT_CODE_ON_ANNOTATIONS=true",
+    shell_quote(bin) .. " --stdin --stdin-name=review.diff",
+    "--config=" .. shell_quote(ini),
+    "--history-dir=" .. shell_quote(hist),
+    "--output=" .. shell_quote(ann),
+    "-- < " .. shell_quote(spool),
+    "2>" .. shell_quote(errlog),
+  }, " ") .. "; rc=$?; printf '%s' \"$rc\" > " .. shell_quote(rc)
+end
+
+local start_cleanup_helper -- assigned below script_path/command_argv are defined
+
+local function open_revdiff_review(config, stops, digest, bin, generation)
+  if config.anchor_id == nil then error("review requires the originating Rex block", 0) end
+
+  local plain = config.plain or ""
+
+  local dir, dir_err = tmp_dir()
+  if dir == nil then error(dir_err, 0) end
+
+  local ok_write, spool_err = write_spool(dir, plain)
+  if not ok_write then
+    tmp_cleanup(dir)
+    error(spool_err, 0)
+  end
+
+  if not touch_empty_ini(dir) then
+    tmp_cleanup(dir)
+    error("could not create empty config for revdiff", 0)
+  end
+
+  local inner = revdiff_block_command(dir, bin)
+  local layout = rex.layout.block({
+    flavor = "com.superlogical.terminal.shell",
+    options = {
+      command = { "sh", "-c", inner },
+      cwd = config.toplevel,
+    },
+    label = config.label,
+  })
+
+  local created, err = rex.session.new_split({
+    anchor_id = config.anchor_id,
+    direction = "horizontal",
+    side = "after",
+    ratio = 0.5,
+    focus = true,
+    layout = layout,
+  })
+  if created == nil then
+    tmp_cleanup(dir)
+    error("session.new_split failed: " .. tostring(err), 0)
+  end
+  local review_id = created.block_ids and created.block_ids[1]
+  if review_id == nil then
+    tmp_cleanup(dir)
+    error("session.new_split returned no block", 0)
+  end
+
+  -- Best effort: a cancelled parent strands the zoomed block and temp dir;
+  -- the helper reaps both when the heartbeat goes stale.
+  start_cleanup_helper(dir, review_id)
+
+  local _, zoom_err = rex.session.zoom_block({ block_id = review_id, zoom = true })
+  if zoom_err ~= nil then
+    rex.log("warn", "could not zoom review: " .. zoom_err)
+  end
+
+  -- A label RPC failure after the split exists must not strand the temp dir
+  -- or the running block; close and clean up, then rethrow the original.
+  local ok_label, label_err =
+    pcall(set_review_label, review_id, display_label(config, generation, digest) .. " · revdiff")
+  if not ok_label then
+    rex.call("block.close", { block_id = review_id, session_id = rex.session_id })
+    tmp_cleanup(dir)
+    error(label_err, 0)
+  end
+
+  -- A revdiff that exits before rex.wait registers emits block_closed too
+  -- early to catch, so never sit in one long wait: poll with short waits and
+  -- treat the review as closed when the event arrives, the block is gone, or
+  -- the rc sentinel has content. The 3600s budget is enforced by elapsed
+  -- time; worst-case event loss costs one poll interval (~5s), not an hour.
+  local deadline = os.time() + 3600
+  local closed = not block_exists(review_id)
+  while not closed do
+    rex.exec({ "sh", "-c", "date +%s > " .. shell_quote(dir .. "/hb") })
+    if rex.wait("block_closed", { block_id = review_id }, 5) ~= nil then
+      closed = true
+    elseif not block_exists(review_id) then
+      closed = true
+    else
+      local rc_probe = read_file_text(dir .. "/rc", true)
+      if rc_probe ~= nil and trim(rc_probe) ~= "" then closed = true end
+    end
+    if not closed and os.time() >= deadline then
+      rex.call("block.close", { block_id = review_id, session_id = rex.session_id })
+      tmp_cleanup(dir)
+      error("revdiff review did not complete in 1 hour", 0)
+    end
+  end
+
+  local rc_text, rc_err = read_file_text(dir .. "/rc", false)
+  if rc_err ~= nil then
+    tmp_cleanup(dir)
+    error(rc_err, 0)
+  end
+  if not rc_text or trim(rc_text) == "" then
+    tmp_cleanup(dir)
+    error(
+      "revdiff did not write its exit code (block may have been closed before the review ran)",
+      0
+    )
+  end
+  local rc = tonumber(trim(rc_text))
+  if rc == nil then
+    tmp_cleanup(dir)
+    error("revdiff wrote a non-numeric exit code: " .. trim(rc_text), 0)
+  end
+
+  local annotations = read_file_text(dir .. "/annotations.md", true) or ""
+  local errlog = read_file_text(dir .. "/err.log", true) or ""
+
+  tmp_cleanup(dir)
+
+  local annotated = trim(annotations) ~= ""
+  if rc ~= 0 and rc ~= 10 then
+    local detail = trim(errlog)
+    error(
+      "revdiff exited with code " .. tostring(rc) .. (detail ~= "" and (": " .. detail) or ""),
+      0
+    )
+  end
+
+  return {
+    backend = "revdiff",
+    annotated = annotated,
+    annotations = annotations,
+    exit_code = rc,
+    block_id = review_id,
+  }
+end
+
 local function parse_display_label(text)
   local base, scope, view, generation, digest =
     tostring(text):match("^(.-) · ([0-9a-f]+) · (.-) · R(%d+) ([0-9a-f]+)")
@@ -450,6 +806,7 @@ local function parse_display_label(text)
     refresh_error = tostring(text):match(" · refresh error") ~= nil,
     render_error = tostring(text):match(" · render error") ~= nil,
     pending = tostring(text):match(" · rendering") ~= nil,
+    is_revdiff = tostring(text):match(" · revdiff") ~= nil,
   }
 end
 
@@ -497,6 +854,15 @@ local function command_argv(config, mode)
   if config.stop then table.insert(argv, "stop=" .. config.stop) end
   if config.untracked then table.insert(argv, "untracked=true") end
   return argv
+end
+
+start_cleanup_helper = function(dir, block_id)
+  local argv = { "rex", "do", script_path(), "mode=cleanup", "tmpdir=" .. dir }
+  if block_id ~= nil then table.insert(argv, "block=" .. block_id) end
+  local started, err = rex.exec.start(argv, { detach = true, stdout = false, stderr = false })
+  if started == nil then
+    rex.log("warn", "could not start cleanup helper: " .. tostring(err))
+  end
 end
 
 local function open_pager(config, generation, digest)
@@ -731,6 +1097,62 @@ if mode == "watch" then
   return
 end
 
+if mode == "cleanup" then
+  local tmpdir = tostring(rex.args.tmpdir or "")
+  if tmpdir:sub(1, 1) ~= "/" then error("cleanup requires an absolute tmpdir", 0) end
+  -- Only ever remove a directory carrying our marker: a stray
+  -- `rex do ... mode=cleanup tmpdir=/somewhere` must never touch user data.
+  local marker = tmpdir .. "/.rex-review-diff-cleanup"
+  local present = rex.exec({ "sh", "-c", "test -f " .. shell_quote(marker) })
+  if present == nil or not present.ok then return end
+  local watch_block = rex.args.block
+  local stale_seconds = 20
+  local helper_deadline = os.time() + 7200
+  while true do
+    rex.sleep(3)
+    local aged = rex.exec({
+      "sh",
+      "-c",
+      table.concat({
+        "now=$(date +%s)",
+        "if [ ! -d " .. shell_quote(tmpdir) .. " ]; then echo gone",
+        "elif hb=$(cat " .. shell_quote(tmpdir .. "/hb") .. " 2>/dev/null); then",
+        -- A full epoch always exceeds 1e9; anything else is a torn read of a
+        -- partial write -> young, re-check next poll.
+        'if [ -n "$hb" ] && [ "$hb" -gt 1000000000 ] 2>/dev/null; then',
+        "if [ $((now - hb)) -gt " .. stale_seconds .. " ]; then echo stale; else echo young; fi",
+        "else echo young",
+        "fi",
+        "else echo stale",
+        "fi",
+      }, "\n"), -- newline-joined: one element per shell statement line
+    })
+    if aged == nil or not aged.ok then
+      rex.log(
+        "warn",
+        "cleanup probe failed for "
+          .. tmpdir
+          .. ": "
+          .. tostring((aged and aged.stderr) or "exec error")
+      )
+    end
+    local verdict = aged ~= nil and trim(aged.stdout) or ""
+    if verdict == "gone" then return end -- parent completed and cleaned up
+    if verdict == "stale" then
+      if watch_block ~= nil then
+        pcall(rex.call, "block.close", { block_id = watch_block, session_id = rex.session_id })
+      end
+      rex.exec({
+        "sh",
+        "-c",
+        "test -f " .. shell_quote(marker) .. " && rm -rf -- " .. shell_quote(tmpdir),
+      })
+      return
+    end
+    if os.time() >= helper_deadline then return end
+  end
+end
+
 if mode ~= "diff" and mode ~= "list" then
   error('mode must be "diff" or "list"', 0)
 end
@@ -745,8 +1167,23 @@ local same_scope = review ~= nil and review.scope == scope_key(config)
 
 local captured, capture_err = capture_diff(config)
 if captured == nil then error(capture_err, 0) end
+config.plain = captured.plain
 local ok, stops = pcall(parse_stops, captured.raw)
 if not ok then error(tostring(stops), 0) end
+
+local revdiff_bin = revdiff_probe()
+local installed = revdiff_bin ~= nil
+
+local backend, backend_why = select_backend(#stops, revdiff_bin)
+if backend == nil then error(backend_why, 0) end
+
+-- stop=N is only rejected in diff mode; mode=list stays a pure manifest.
+if mode ~= "list" and backend == "revdiff" and config.stop ~= nil then
+  error(
+    "stop=N is not supported with the revdiff backend; reopen in less mode (set REX_REVIEW_DIFF_REVDIFF=0)",
+    0
+  )
+end
 
 local function manifest(generation, digest)
   return {
@@ -759,6 +1196,8 @@ local function manifest(generation, digest)
     digest = digest,
     total = #stops,
     stops = public_stops(stops),
+    backend = backend,
+    revdiff_available = installed,
   }
 end
 
@@ -782,7 +1221,19 @@ end
 
 -- Only an exact scope+view match is reusable. In particular, reopening a
 -- stopped view without stop restores the full diff instead of doing nothing.
-if same_scope and review.view == requested_view then
+-- Reuse is only valid when both the live review and the selected backend are
+-- the less pager for the same scope+view: the watcher guarantees a less pager
+-- tracks the newest capture. A revdiff review is a blocking single-shot
+-- session with no live refresh and possibly unsaved annotations, so it can
+-- never be "reused"; a revdiff request always takes the blocking open path,
+-- replacing a stale review if one exists.
+local existing_is_revdiff = review ~= nil and review.is_revdiff == true
+if
+  same_scope
+  and review.view == requested_view
+  and not existing_is_revdiff
+  and backend == "less"
+then
   local result = manifest(projected_generation(), captured.digest)
   result.block_id = review.block_id
   result.view = review.view
@@ -800,6 +1251,19 @@ if review ~= nil then
   rex.call("block.close", { block_id = review.block_id, session_id = rex.session_id })
 end
 local next_generation = review ~= nil and review.generation + 1 or 1
+
+if backend == "revdiff" then
+  local opened = open_revdiff_review(config, stops, captured.digest, revdiff_bin, next_generation)
+  local revdiff_result = manifest(next_generation, captured.digest)
+  revdiff_result.block_id = opened.block_id
+  revdiff_result.anchor_id = config.anchor_id
+  revdiff_result.reused = false
+  revdiff_result.annotated = opened.annotated
+  revdiff_result.annotations = opened.annotations
+  revdiff_result.exit_code = opened.exit_code
+  return revdiff_result
+end
+
 local review_id, open_err = open_pager(config, next_generation, captured.digest)
 if review_id == nil then error(open_err, 0) end
 

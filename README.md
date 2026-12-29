@@ -5,10 +5,12 @@ colorized Git diff in a tiled split beside the originating Rex block. Every
 hunk receives a visible `D<n>` reference, so you can request refinements such
 as `D4: extract this helper` without quoting the surrounding file.
 
-Opening the review does not move keyboard focus or block the calling program's
-turn. Output from the program and any advisor/reviewer role remains visible
-while the diff refreshes. The script creates **no temporary files or
-directories**, in the repository or elsewhere.
+With the default less viewer, opening the review does not move keyboard focus
+or block the calling program's turn. Output from the program and any
+advisor/reviewer role remains visible while the diff refreshes. The less
+viewer creates **no temporary files or directories**, in the repository or
+elsewhere. The optional revdiff backend (see below) is blocking, takes focus,
+and uses one short-lived private temp dir.
 
 **The script only displays diffs and their hunk references.** It does not
 approve or certify reviews, enforce commit readiness, stage files, create
@@ -25,10 +27,13 @@ the calling program's separate workflow.
 | POSIX `sh` | Runs the `rex do … mode=render | less -R` pager pipeline. |
 | `less` | Provides interactive scrolling, search, colors, and `q` to close the review. |
 | POSIX `pwd` | Resolves a relatively invoked script to an absolute path for its internal render/watch commands. |
+| `revdiff` (optional) | When installed, opens a zoomed full-window review and captures annotations; the less viewer is used when it is absent. |
 
 Git, the shell, and `less` are executed directly; the script does not require an
-agent program or agent-specific API. There is no build step, installation helper,
-temporary file, or runtime directory.
+agent program or agent-specific API. There is no build step, installation helper.
+The less viewer creates no files, directories, or persistent state; the
+optional revdiff backend creates one short-lived private temp dir that is
+removed after each review.
 
 For contributors, [`stylua`](https://github.com/JohnnyMorganz/StyLua) is also
 required to apply and check the pinned Lua formatting: `stylua .` and
@@ -66,10 +71,83 @@ rex do /path/to/rex-review-diff/review-diff.lua mode=list --json
 | `untracked` | `true` appends each non-ignored untracked file to the capture. |
 | `label` | Identifies the review in this Rex session (default `Diff Review`), up to 64 UTF-8 bytes. Use different labels for concurrent reviews. |
 | `mode` | `diff` (default) displays the diff; `list` returns its hunk manifest as JSON. |
-| `stop` | Replaces the review with an isolated view of one positive hunk number. |
+| `stop` | Replaces the review with an isolated view of one positive hunk number. Not supported by the revdiff backend. |
 
 `render` and `watch` are internal modes used by the pager pipeline and live
 refresher.
+
+Set `REX_REVIEW_DIFF_REVDIFF=0` to disable the revdiff backend (always less) or
+`REX_REVIEW_DIFF_REVDIFF=1` to force it (error if missing).
+
+## Optional revdiff backend
+
+When [`revdiff`](https://github.com/umputun/revdiff) is installed on `PATH`,
+the diff viewer uses it instead of `less`. revdiff is a single Go binary you
+install from its releases (Homebrew, direct binary, or
+`go install github.com/umputun/revdiff/app/revdiff@latest`). The less path
+is unchanged when revdiff is absent. A `stop=N` request in diff mode is
+rejected with a clear error — revdiff has no hunk-targeting equivalent —
+and `mode=list` stays a pure manifest in both backends.
+
+| Argument | Effect |
+| --- | --- |
+| `REX_REVIEW_DIFF_REVDIFF` | `auto` (default): use revdiff when installed; `0` (or `false`/`no`/`off`): force the less path even when installed; `1` (or `true`/`yes`/`on`): force revdiff and fail if it is missing. |
+
+Backend selection is per-process; `mode=list` reports `backend` and
+`revdiff_available` without opening anything.
+
+The revdiff review is a zoomed full-window split of the agent's own block, the
+same UX revdiff ships in its own Claude Code/Codex plugin. Focus moves to the
+review and `rex do` blocks until it closes. Differences from the less path:
+focus is taken (not preserved), the command blocks (it does not return
+immediately), there is no live refresh, `stop=N` is rejected, annotations are
+captured, and one short-lived private temp dir is used.
+
+The viewer shows the exact same capture the less viewer renders (the same
+`git diff` bytes, parsed the same way); revdiff receives a plain unified diff
+over stdin, with ANSI escape codes stripped. Annotations collected inside
+revdiff are written to a private temporary file which the script reads and
+returns as `annotations` (a JSON string field) on the manifest. A clean quit
+with no annotations returns `annotated: false` and `annotations: ""`.
+`annotated` is derived from the annotations file, so it is `true` whenever
+annotations exist; `exit_code` is 10 on revdiff builds that honor the
+`REVDIFF_EXIT_CODE_ON_ANNOTATIONS=true` environment variable exported for the
+review, and may be 0 on older builds that ignore it. The private temp dir
+(created with `umask 077` + `mktemp -d`) is removed after the review on the
+normal and handled-error paths. If the script is cancelled or killed mid-review
+(SIGTERM), a detached cleanup helper — started with the review, watching a
+heartbeat file in the temp dir — closes the stranded review block and reaps the
+directory within roughly 30 seconds. Only a kill of the whole process group
+including that helper, or a Rex server crash before the review's cleanup
+helper started, can leave a directory behind.
+
+revdiff's history auto-save is redirected to the same temporary directory, so
+nothing is written under `~/.config/revdiff/history/`; revdiff's config and
+environment are neutralized (`--config` pointed at an empty file, every
+`REVDIFF_*` variable listed in `REVDIFF_ENV_SCRUB` unset via `env -u`), so
+your `~/.config/revdiff/config` and color/theme/behavior variables are
+ignored.
+The capture is fed via `--stdin`, so revdiff's own VCS detection, `R` reload,
+history, and `--annotations` preloading are all unused.
+
+Failure behavior: a revdiff review that does not complete within 1 hour, a
+non-zero exit code (anything other than `0` or `10`), or a missing rc file
+fails the command with a clear error; the block is closed and the private temp
+dir removed.
+`stop=N` in diff mode is rejected before any viewer opens (reopen in less
+mode to use it). An empty capture falls back to the less viewer, which prints
+`No changes.`
+
+Not supported in revdiff mode: live refresh/auto-reload, `stop=N`, isolated
+hunk views. Use the less viewer for those.
+
+Security note: revdiff is an unpinned external binary not covered by any
+published OpenSSF Scorecard results. It is executed with arguments derived
+only from `rex.args`; the stdin review flow itself requires no network access,
+and the launcher redirects revdiff's known state paths (config, history,
+output) into the private temp dir. This is a convention, not a sandbox: the
+launcher does not enforce network or filesystem isolation, so revdiff still
+runs with the full privileges of the user.
 
 ## Scope, views, and live generations
 
@@ -92,8 +170,12 @@ monotonically while the same labelled review is replaced.
 `mode=list` requires the active scope when one exists; use another label for a
 concurrent scope or reopen diff mode to replace it. The manifest reports the
 selected arguments, `view`, `generation`, `digest`, `total`, and `stops` so D
-references can be resolved against the current diff. `block_id`, `anchor_id`,
-and `reused` identify display ownership when a live view exists.
+references can be resolved against the current diff. `backend` reports the
+selected viewer; `revdiff_available` reports whether revdiff was installed on
+`PATH` (independent of the operator's override); `block_id`, `anchor_id`, and
+`reused` identify display ownership when a live view exists. In revdiff mode the
+manifest also carries `annotated`, `annotations`, and `exit_code`, populated
+after the review completes.
 `D1…Dn` are positional references in the latest generation, not stable content
 identities. Resolve a `D<n>` comment against the latest manifest immediately
 before acting.
@@ -118,13 +200,18 @@ repository/staging state before any Git write operation. For example, enabling
 
 ## Layout and live refresh
 
-The diff opens to the right of the originating Rex block with `focus=false`.
-The helper targets 100 columns for the diff while preserving 60 columns for
-the calling pane. If the window is narrower, the diff receives the remaining
-width; if no positive width remains, creation fails before changing the
-layout.
+In the less viewer, the diff opens to the right of the originating Rex block
+with `focus=false`. The helper targets 100 columns for the diff while
+preserving 60 columns for the calling pane. If the window is narrower, the
+diff receives the remaining width; if no positive width remains, creation
+fails before changing the layout.
 
-The pager pipeline is `rex do … mode=render | less -R`. Before rendering, the
+The revdiff backend opens the review as a zoomed full-window split of the
+calling block with `focus=true` — revdiff is a keyboard-first TUI and takes
+the keyboard; the script blocks until the review closes. Live refresh and
+`stop=N` do not apply to it.
+
+The less viewer's pager pipeline is `rex do … mode=render | less -R`. Before rendering, the
 internal render command asks Rex to apply the target ratio and waits until the
 terminal reports the resulting dimensions. The diff therefore does not render
 at an intermediate split width. Missing panes or persistent sizing failures
@@ -157,10 +244,12 @@ an isolated stop has no effect on commit or review approval outside this tool.
 
 ## Role in a review workflow
 
-The opening `rex do` is non-blocking. A review may remain open and update while
-work continues. A calling program may require the user to see the latest
-complete diff and explicitly approve before publishing changes; that is a
-conversation and workflow rule, not state controlled by this script.
+With the less viewer, the opening `rex do` is non-blocking: a review may
+remain open and update while work continues. With the revdiff backend, the
+opening `rex do` blocks until the review closes (the same contract revdiff
+ships in its Rex launcher). A calling program may require the user to see the
+latest complete diff and explicitly approve before publishing changes; that is
+a conversation and workflow rule, not state controlled by this script.
 
 A caller performing writes must separately check the repository and index,
 review the appropriate scope, and obtain whatever approval its workflow
@@ -181,3 +270,11 @@ not leave a permanent `rendering` block.
 Hashing uses `git hash-object --stdin` only to detect and label displayed
 revisions; it does not create repository objects. No files are needed for raw
 captures, rendered snapshots, manifests, watcher state, or scope fingerprints.
+
+The revdiff backend is the one exception to the no-temp-files rule: it
+creates a short-lived private temp dir (spool, config, output, stderr, rc, and
+a bounded history dir) which is removed after the review completes, whether
+the review succeeds, fails, or is cancelled by the user. The revdiff binary
+itself is not vendored or pinned — it is expected on `PATH` and is executed
+with arguments derived only from `rex.args` and the capture; the stdin review
+flow requires no network access, though no isolation is enforced.
