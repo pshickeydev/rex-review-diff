@@ -27,7 +27,7 @@ the calling program's separate workflow.
 | POSIX `sh` | Runs the `rex do … mode=render | less -R` pager pipeline. |
 | `less` | Provides interactive scrolling, search, colors, and `q` to close the review. |
 | POSIX `pwd` | Resolves a relatively invoked script to an absolute path for its internal render/watch commands. |
-| `revdiff` (optional) | When installed, opens a zoomed full-window review and captures annotations; the less viewer is used when it is absent. |
+| `revdiff` (optional) | When installed, opens the review in a floating pane above the caller's window and captures annotations; the less viewer is used when it is absent. |
 
 Git, the shell, and `less` are executed directly; the script does not require an
 agent program or agent-specific API. There is no build step, installation helper.
@@ -96,12 +96,14 @@ and `mode=list` stays a pure manifest in both backends.
 Backend selection is per-process; `mode=list` reports `backend` and
 `revdiff_available` without opening anything.
 
-The revdiff review is a zoomed full-window split of the agent's own block, the
-same UX revdiff ships in its own Claude Code/Codex plugin. Focus moves to the
-review and `rex do` blocks until it closes. Differences from the less path:
-focus is taken (not preserved), the command blocks (it does not return
-immediately), there is no live refresh, `stop=N` is rejected, annotations are
-captured, and one short-lived private temp dir is used.
+The revdiff review opens as a floating pane (`session.new_layer`) above the
+caller's window: revdiff takes keyboard focus inside the pane while the
+existing layout stays visible behind it. The pane is created focused and its
+layer closes when the review block exits, exactly like any other Rex layer;
+zoom is not involved. `rex do` blocks until the review closes. Differences
+from the less path: focus is taken (not preserved), the command blocks (it
+does not return immediately), there is no live refresh, `stop=N` is rejected,
+annotations are captured, and one short-lived private temp dir is used.
 
 The viewer shows the exact same capture the less viewer renders (the same
 `git diff` bytes, parsed the same way); revdiff receives a plain unified diff
@@ -206,10 +208,10 @@ preserving 60 columns for the calling pane. If the window is narrower, the
 diff receives the remaining width; if no positive width remains, creation
 fails before changing the layout.
 
-The revdiff backend opens the review as a zoomed full-window split of the
-calling block with `focus=true` — revdiff is a keyboard-first TUI and takes
-the keyboard; the script blocks until the review closes. Live refresh and
-`stop=N` do not apply to it.
+The revdiff backend opens the review as a floating pane (`focus=true`) over
+the calling block's window — revdiff is a keyboard-first TUI and takes the
+keyboard inside the pane; the script blocks until the review closes. Live
+refresh and `stop=N` do not apply to it.
 
 The less viewer's pager pipeline is `rex do … mode=render | less -R`. Before rendering, the
 internal render command asks Rex to apply the target ratio and waits until the

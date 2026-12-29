@@ -1,7 +1,7 @@
 -- review-diff.lua — live, addressable Git diffs beside the originating block.
 -- No files, directories, or persistent state outside this process are created
--- by the less viewer. The optional revdiff backend opens a zoomed full-window
--- review and creates one short-lived private temp dir that is removed after
+-- by the less viewer. The optional revdiff backend opens a floating review
+-- pane and creates one short-lived private temp dir that is removed after
 -- the review.
 --
 --   rex do review-diff.lua [dir=DIR] [staged=true] [rev=REV] [label=LABEL]
@@ -11,9 +11,8 @@
 -- render runs inside the pager pipeline. watch runs as a detached local rex do
 -- process and keeps its live generation state in memory until less closes.
 --
--- Backend selection: when revdiff is on PATH it opens a zoomed full-window
--- review and captures annotations to the manifest; otherwise the less viewer
--- stays. Override with REX_REVIEW_DIFF_REVDIFF=0 (always less) or =1 (force
+-- Backend selection: when revdiff is on PATH it opens a floating review pane
+-- and captures annotations to the manifest; otherwise the less viewer stays. Override with REX_REVIEW_DIFF_REVDIFF=0 (always less) or =1 (force
 -- revdiff, error if missing).
 
 local LABEL_DEFAULT = "Diff Review"
@@ -454,9 +453,9 @@ end
 -- ---------------------------------------------------------------------------
 -- Optional revdiff backend
 --
--- revdiff is an optional, detected viewer. When present it opens a zoomed
--- full-window review and captures annotations through a private temp file;
--- the less viewer remains the default and the hunk-focused path.
+-- revdiff is an optional, detected viewer. When present it opens a floating
+-- review pane and captures annotations through a private temp file; the less
+-- viewer remains the default and the hunk-focused path.
 -- ---------------------------------------------------------------------------
 
 local REVDIFF_ENV_SCRUB = {
@@ -570,14 +569,25 @@ local function block_exists(block_id)
   if view == nil then return true end -- conservative: treat RPC failure as alive
   for _, window in ipairs(view.windows or {}) do
     for _, layer in ipairs(window.layers or {}) do
-      if layer.kind == "tiled" then
-        for _, block in ipairs(layer.blocks or {}) do
-          if block.block_id == block_id then return true end
-        end
+      for _, block in ipairs(layer.blocks or {}) do
+        if block.block_id == block_id then return true end
       end
     end
   end
   return false
+end
+
+local function window_of_block(block_id)
+  local view = rex.session.view({})
+  if view == nil then return nil end
+  for _, window in ipairs(view.windows or {}) do
+    for _, layer in ipairs(window.layers or {}) do
+      for _, block in ipairs(layer.blocks or {}) do
+        if block.block_id == block_id then return window.window_id end
+      end
+    end
+  end
+  return nil
 end
 
 local function tmp_dir()
@@ -691,32 +701,28 @@ local function open_revdiff_review(config, stops, digest, bin, generation)
     label = config.label,
   })
 
-  local created, err = rex.session.new_split({
-    anchor_id = config.anchor_id,
-    direction = "horizontal",
-    side = "after",
-    ratio = 0.5,
+  -- Floating pane above the caller's window: revdiff keeps keyboard focus
+  -- while the surrounding layout stays visible behind it. Closing the block
+  -- (quit or helper) closes the layer with it.
+  local created, err = rex.session.new_layer({
+    window_id = window_of_block(config.anchor_id),
+    bounds = { x = 0.08, y = 0.06, w = 0.84, h = 0.88 },
     focus = true,
     layout = layout,
   })
   if created == nil then
     tmp_cleanup(dir)
-    error("session.new_split failed: " .. tostring(err), 0)
+    error("session.new_layer failed: " .. tostring(err), 0)
   end
   local review_id = created.block_ids and created.block_ids[1]
   if review_id == nil then
     tmp_cleanup(dir)
-    error("session.new_split returned no block", 0)
+    error("session.new_layer returned no block", 0)
   end
 
-  -- Best effort: a cancelled parent strands the zoomed block and temp dir;
+  -- Best effort: a cancelled parent strands the floating block and temp dir;
   -- the helper reaps both when the heartbeat goes stale.
   start_cleanup_helper(dir, review_id)
-
-  local _, zoom_err = rex.session.zoom_block({ block_id = review_id, zoom = true })
-  if zoom_err ~= nil then
-    rex.log("warn", "could not zoom review: " .. zoom_err)
-  end
 
   -- A label RPC failure after the split exists must not strand the temp dir
   -- or the running block; close and clean up, then rethrow the original.
@@ -752,17 +758,10 @@ local function open_revdiff_review(config, stops, digest, bin, generation)
     end
   end
 
-  local rc_text, rc_err = read_file_text(dir .. "/rc", false)
-  if rc_err ~= nil then
+  local rc_text = read_file_text(dir .. "/rc", true) or ""
+  if trim(rc_text) == "" then
     tmp_cleanup(dir)
-    error(rc_err, 0)
-  end
-  if not rc_text or trim(rc_text) == "" then
-    tmp_cleanup(dir)
-    error(
-      "revdiff did not write its exit code (block may have been closed before the review ran)",
-      0
-    )
+    error("revdiff review was closed or replaced before it completed; reopen it to review", 0)
   end
   local rc = tonumber(trim(rc_text))
   if rc == nil then
@@ -816,14 +815,12 @@ local function find_review(label)
   local found
   for _, window in ipairs(view.windows or {}) do
     for _, layer in ipairs(window.layers or {}) do
-      if layer.kind == "tiled" then
-        for _, block in ipairs(layer.blocks or {}) do
-          local info = parse_display_label(block.label)
-          if info ~= nil and info.base == label then
-            if found ~= nil then error("more than one review uses label " .. label, 0) end
-            found = info
-            found.block_id = block.block_id
-          end
+      for _, block in ipairs(layer.blocks or {}) do
+        local info = parse_display_label(block.label)
+        if info ~= nil and info.base == label then
+          if found ~= nil then error("more than one review uses label " .. label, 0) end
+          found = info
+          found.block_id = block.block_id
         end
       end
     end

@@ -50,8 +50,10 @@ There are no approval, verification, staging, commit, or push controls.
   Empty captures always fall back to less (revdiff would show an empty scratch
   buffer). `stop=N` is rejected before any viewer opens in revdiff mode.
 - In revdiff mode the script blocks until the review closes (`rex.wait` on
-  `block_closed`), the split is zoomed (`focus=true`, not `focus=false`), and
-  the capture is fed to revdiff via `--stdin` (stdin spool, ANSI stripped).
+  `block_closed`), the review lives in a focused floating layer
+  (`session.new_layer`) above the caller's window — layout visible behind,
+  layer closes with the block, zoom is not used — and the capture is fed to
+  revdiff via `--stdin` (stdin spool, ANSI stripped).
   Annotations and the exit code land in a private temp dir (`umask 077` +
   `mktemp -d`) and are never reused; the temp dir is removed on every handled
   path. Each revdiff review also starts a detached `mode=cleanup` helper that
@@ -73,7 +75,8 @@ There are no approval, verification, staging, commit, or push controls.
   run `mode=watch`; do not add helper scripts, runtime files, or additional
   pager-exit waits to the public command.
 - Less-mode splits are anchored to the originating Rex block with `focus=false`
-  (the revdiff split deliberately takes focus and zooms). Ratios are computed from terminal dimensions: target 100
+  (the revdiff review takes focus inside its own floating layer instead).
+  Ratios are computed from terminal dimensions: target 100
   diff columns, preserve 60 calling-pane columns, and remember that `ratio`
   belongs to the before/calling side. Gate rendering on the applied dimensions;
   creating the split and receiving its resulting terminal size are asynchronous.
